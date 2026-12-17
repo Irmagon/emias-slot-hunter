@@ -120,12 +120,22 @@
     // искать дальше имеет смысл только раньше неё. Иначе при «после записи
     // искать ещё раньше» охотник гонял запись по кругу внутри дня: 9:36 →
     // 8:00 (ближе к текущей) → 9:36 (теперь ближе она) → …
+    // Дни недели, в которые человеку удобно (t.weekdays: 0 — понедельник,
+    // 6 — воскресенье). Пусто или нет поля — подходит любой день.
+    const hasWeekdays = (t) => Array.isArray(t.weekdays) && t.weekdays.length > 0 && t.weekdays.length < 7;
+    function weekdayOf(day) {
+      const [y, m, d] = String(day).slice(0, 10).split('-').map(Number);
+      return (new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 6) % 7;
+    }
+    const weekdayOk = (t, day) => !hasWeekdays(t) || t.weekdays.map(Number).includes(weekdayOf(day));
+
     function currentInWindow(t, appointments) {
       if (!t.current) return false;
       const day = String(t.current).slice(0, 10);
       if (t.onlyDay && day !== t.onlyDay) return false;
       if (t.dateFrom && day < t.dateFrom) return false;
       if (t.dateTo && day > t.dateTo) return false;
+      if (!weekdayOk(t, day)) return false;
       const hhmm = slotHHMM(t.current);
       if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) {
         if (hhmm < t.timeFrom && hhmm > t.timeTo) return false;
@@ -151,7 +161,7 @@
     function effectiveTarget(t, appointments) {
       if (!t.anyTime || !t.current || t.near || !t.keepImproving || t.onlyIfConflict) return t;
       // Окно задают дни (мастер ставит anyTime только с днём или датами).
-      if (!t.onlyDay && !t.dateFrom && !t.dateTo) return t;
+      if (!t.onlyDay && !t.dateFrom && !t.dateTo && !hasWeekdays(t)) return t;
       return currentInWindow(t, appointments) ? { ...t, anyTime: false } : t;
     }
 
@@ -189,6 +199,7 @@
         if (t.onlyDay && day !== t.onlyDay) { reject(slot, 'другой день'); continue; }
         if (t.dateFrom && day < t.dateFrom) { reject(slot, 'раньше выбранной даты'); continue; }
         if (t.dateTo && day > t.dateTo) { reject(slot, 'позже выбранной даты'); continue; }
+        if (!weekdayOk(t, day)) { reject(slot, 'не тот день недели'); continue; }
         // «С 18:00 до 09:00» (с позже до) — до и после работы: подходит время
         // после «с» ИЛИ до «до». Иначе — обычное окно с … до ….
         const hhmm = slotHHMM(slot.startTime);

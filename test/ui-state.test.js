@@ -365,3 +365,39 @@ test('formFromTarget: условия из готовой цели собираю
     assert.deepEqual(back, t, JSON.stringify(patch));
   }
 });
+
+// Выбор дат, вариант 2: дни недели и поправимые границы утра и вечера.
+test('buildTarget: дни недели попадают в цель, только если выбраны не все', () => {
+  const fresh = { ...option, current: null };
+  const t = ui.buildTarget(fresh, { ...ui.normalizeForm({ whenPreset: 'custom', dateFrom: '2026-12-17', dateTo: '2026-12-30', weekdays: [0, 2, 3, 4, 5, 6] }), where: 'any', mode: 'auto' });
+  assert.deepEqual(t.weekdays, [0, 2, 3, 4, 5, 6]);
+  assert.match(ui.describeTarget(t), /кроме вт/);
+  const all = ui.buildTarget(fresh, { ...ui.normalizeForm({ whenPreset: 'custom', dateFrom: '2026-12-17', dateTo: '2026-12-30', weekdays: null }), where: 'any', mode: 'auto' });
+  assert.equal(all.weekdays, undefined);
+  const morning = ui.buildTarget(fresh, { ...ui.normalizeForm({ whenPreset: 'morning', weekdays: [0, 2] }), where: 'any', mode: 'auto' });
+  assert.equal(morning.weekdays, undefined, 'у «только утром» дни недели из «своих дат» не применяются');
+});
+
+test('weekdaysText: «кроме …» или «только …», что короче', () => {
+  assert.equal(ui.weekdaysText([0, 2, 3, 4, 5, 6]), 'кроме вт');
+  assert.equal(ui.weekdaysText([0, 2]), 'только пн, ср');
+});
+
+test('утро и вечер: границу можно поправить, старое время от «своих дат» не мешает', () => {
+  const fresh = { ...option, current: null };
+  const build = (form) => ui.buildTarget(fresh, { ...ui.normalizeForm(form), where: 'any', mode: 'auto' });
+  assert.equal(build({ whenPreset: 'morning', morningTo: '11:00', timeTo: '20:00' }).timeTo, '11:00');
+  assert.equal(build({ whenPreset: 'evening', eveningFrom: '19:30', timeFrom: '07:00' }).timeFrom, '19:30');
+  const w = build({ whenPreset: 'work', workFrom: '19:00', workTo: '08:30' });
+  assert.deepEqual([w.timeFrom, w.timeTo], ['19:00', '08:30']);
+});
+
+test('formFromTarget: утро до 11:00 и дни недели восстанавливаются в мастере', () => {
+  const fresh = { ...option, current: null };
+  const m = ui.formFromTarget({ ...ui.buildTarget(fresh, { ...ui.normalizeForm({ whenPreset: 'morning', morningTo: '11:00' }), where: 'any', mode: 'auto' }) }, fresh, {});
+  assert.equal(m.whenPreset, 'morning');
+  assert.equal(m.morningTo, '11:00');
+  const c = ui.formFromTarget(ui.buildTarget(fresh, { ...ui.normalizeForm({ whenPreset: 'custom', weekdays: [0, 2] }), where: 'any', mode: 'auto' }), fresh, {});
+  assert.equal(c.whenPreset, 'custom');
+  assert.deepEqual(c.weekdays, [0, 2]);
+});

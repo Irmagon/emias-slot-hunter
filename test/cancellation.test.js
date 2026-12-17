@@ -198,13 +198,15 @@ async function mountUi(env, extra = {}) {
     constructor(...args) { super(...(args.length ? args : [NOW])); }
     static now() { return NOW; }
   }
+  const doc = { body, createElement: (tag) => new Element(tag), createTextNode: (text) => {
+    const node = new Element('#text'); node.textContent = text; return node;
+  }, ...(extra.document || {}) };
   vm.runInNewContext(uiSource, {
     window: { localStorage: env.storage, fetch: env.fetch },
-    document: { body, createElement: (tag) => new Element(tag), createTextNode: (text) => {
-      const node = new Element('#text'); node.textContent = text; return node;
-    }, ...(extra.document || {}) },
+    document: doc,
+    ...(extra.Notification ? { Notification: extra.Notification } : {}),
     ...(extra.navigator ? { navigator: extra.navigator } : {}),
-    EmiasCore: { create: () => { core = env.createCore(); return core; }, createUiState },
+    EmiasCore: { VERSION: extra.version, create: () => { core = env.createCore(); return core; }, createUiState },
     Date: FixedDate, console,
     setTimeout: setTimer, setInterval: setTimer, clearTimeout: (id) => timers.delete(id), clearInterval: (id) => timers.delete(id),
   });
@@ -216,7 +218,7 @@ async function mountUi(env, extra = {}) {
     assert.ok(found, 'кнопка ' + text);
     return found;
   };
-  return { core, root, button, timers };
+  return { core, root, button, timers, doc };
 }
 
 for (const outcome of ['cancelled', 'refused', 'booked', 'restarted']) {
@@ -440,3 +442,51 @@ test('интерфейс: цель остановлена — «⛔ Поиск �
   const again = await mountUi(env, { expectRunning: false });
   assert.match(again.root.querySelector('.esh-badge').textContent, /⛔ Поиск остановлен/);
 });
+
+// Комментарий в канале: «нашлось окно, а я сообщение увидел не сразу».
+// Пока висит вопрос «записать?», заголовок вкладки мигает «❗ Нужен ответ»,
+// а после ответа возвращается прежним.
+test('интерфейс: вопрос «записать?» — заголовок вкладки мигает, пока не ответили', async () => {
+  const env = await environment({ mode: 'confirm', scenario: 'bookLab' });
+  const ui = await mountUi(env, { document: { title: 'ЕМИАС', hidden: true, hasFocus: () => false } });
+  await env.timer.queue.shift()();
+  await new Promise(setImmediate);
+  assert.equal(ui.root.querySelector('.esh-confirms').children.length, 1, 'вопрос появился');
+  const tickAll = () => { for (const t of [...ui.timers.values()].filter((x) => x.ms === 1000)) t.fn(); };
+  tickAll();
+  assert.equal(ui.doc.title, '❗ Нужен ответ · ЕМИАС');
+  tickAll();
+  assert.equal(ui.doc.title, 'ЕМИАС', 'мигает');
+  tickAll();
+  ui.button('Пропустить').click();
+  await new Promise(setImmediate);
+  tickAll();
+  assert.equal(ui.doc.title, 'ЕМИАС', 'после ответа заголовок прежний');
+  assert.ok(![...ui.timers.values()].some((x) => x.ms === 1000 && x.fn.toString().includes('Нужен ответ')), 'мигание остановлено');
+});
+
+// Запись к врачу без направления решили пока не брать: ЕМИАС часто просит
+// анкету о симптомах, а заполнять её заранее охотник не будет. Блок скрыт и
+// в тестовых сборках, разработчик включает его вручную ключом в хранилище.
+for (const manual of [false, true]) {
+  test(`интерфейс: запись без направления ${manual ? 'включается только вручную' : 'скрыта, и в тестовой сборке тоже'}`, async () => {
+    const env = await environment({ mode: 'auto', scenario: 'bookLab' });
+    if (manual) env.storage.setItem('emiasSlotHunter:experiment:speciality', '1');
+    const ui = await mountUi(env, { version: '0.1.9-test.4' });
+    let asked = 0;
+    ui.core.discover = async () => [];
+    ui.core.specialities = async () => { asked += 1; return [{ id: 'spec:2001', scenario: 'bookSpeciality', title: 'Терапевт' }]; };
+    ui.root.querySelector('.esh-badge').click();
+    ui.button('Изменить условия').click();
+    for (let i = 0; i < 10; i++) await new Promise(setImmediate);
+    const text = ui.root.textContent;
+    assert.match(text, /Шаг 1 из 3/);
+    if (manual) {
+      assert.match(text, /Записаться к врачу без направления/);
+      assert.equal(asked, 1);
+    } else {
+      assert.doesNotMatch(text, /без направления/);
+      assert.equal(asked, 0, 'список специальностей в ЕМИАС даже не запрашиваем');
+    }
+  });
+}

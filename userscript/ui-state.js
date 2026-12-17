@@ -67,6 +67,10 @@
         deadline,
         timeFrom: form.timeFrom || null,
         timeTo: form.timeTo || null,
+        // Дни недели, в которые удобно (0 — пн … 6 — вс). Все или ни одного —
+        // значит, без ограничения, и поля в цели нет.
+        ...(Array.isArray(form.weekdays) && form.weekdays.length > 0 && form.weekdays.length < 7
+          ? { weekdays: [...new Set(form.weekdays.map(Number))].sort((a, b) => a - b) } : {}),
         addressContains: form.where === 'sameCampus' ? stripCampus(option.address)
           : form.where === 'contains' ? (form.addressContains || null) : null,
         prefer: form.preferUntil ? { until: form.preferUntil, timeTo: form.preferTimeTo || null } : null,
@@ -107,6 +111,14 @@
       return found ? found.title : 'выбрана';
     }
 
+    // «кроме вт» или «только пн, ср»: что короче.
+    const WD_SHORT = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
+    function weekdaysText(list) {
+      const on = [...new Set(list.map(Number))].filter((i) => i >= 0 && i < 7).sort((a, b) => a - b);
+      const off = [0, 1, 2, 3, 4, 5, 6].filter((i) => !on.includes(i));
+      return off.length <= on.length ? 'кроме ' + off.map((i) => WD_SHORT[i]).join(', ') : 'только ' + on.map((i) => WD_SHORT[i]).join(', ');
+    }
+
     function describeTarget(t) {
       const parts = [];
       if (t.near) parts.push(`подгоняю ближе к ${human(t.near.start)}–${String(t.near.end).slice(11, 16)}`);
@@ -131,6 +143,7 @@
         else if (!t.current && !t.near) parts.push('в ближайшие дни');
       }
 
+      if (Array.isArray(t.weekdays) && t.weekdays.length && t.weekdays.length < 7) parts.push(weekdaysText(t.weekdays));
       if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) parts.push(`время после ${t.timeFrom} или до ${t.timeTo}`);
       else if (t.timeFrom && t.timeTo) parts.push(`время с ${t.timeFrom} до ${t.timeTo}`);
       else if (t.timeFrom) parts.push(`время после ${t.timeFrom}`);
@@ -311,13 +324,14 @@
         Object.assign(f, { whenPreset: 'custom', dateFrom: t.onlyDay, dateTo: t.onlyDay, timeFrom: tf, timeTo: tt });
       } else if (t.onlyDay && t.current) {
         f.whenPreset = 'sameDay';
-      } else if (t.dateFrom || t.dateTo) {
+      } else if (t.dateFrom || t.dateTo || (Array.isArray(t.weekdays) && t.weekdays.length)) {
         Object.assign(f, { whenPreset: 'custom', dateFrom: t.dateFrom || '', dateTo: t.dateTo || '', timeFrom: tf, timeTo: tt });
-      } else if (!tf && tt === '12:00') f.whenPreset = 'morning';
-      else if (tf === '18:00' && !tt) f.whenPreset = 'evening';
-      else if (tf === '18:00' && tt === '09:00') f.whenPreset = 'work';
+      } else if (!tf && tt) Object.assign(f, { whenPreset: 'morning', morningTo: tt });
+      else if (tf && !tt) Object.assign(f, { whenPreset: 'evening', eveningFrom: tf });
+      else if (tf && tt && tf > tt) Object.assign(f, { whenPreset: 'work', workFrom: tf, workTo: tt });
       else if (tf || tt) Object.assign(f, { whenPreset: 'custom', dateFrom: '', dateTo: '', timeFrom: tf, timeTo: tt });
       else f.whenPreset = 'asap';
+      f.weekdays = Array.isArray(t.weekdays) && t.weekdays.length ? [...t.weekdays] : null;
 
       if (!t.addressContains) f.where = 'any';
       else if (option && option.address && t.addressContains === stripCampus(option.address)) f.where = 'sameCampus';
@@ -348,12 +362,15 @@
       // новой записи — самое раннее в это время, для переноса — раньше
       // текущей записи, но в это время.
       if (f.whenPreset) {
-        const timeOnly = (from, to) => { f.when = 'range'; f.dateFrom = ''; f.dateTo = ''; f.timeFrom = from; f.timeTo = to; };
+        // Границу можно поправить в мастере («утром, до 11:00»). Она живёт в
+        // своих полях (morningTo, eveningFrom, workFrom/workTo), а не в
+        // timeFrom/timeTo: там могло остаться время от «своих дат».
+        const timeOnly = (from, to) => { f.when = 'range'; f.dateFrom = ''; f.dateTo = ''; f.weekdays = null; f.timeFrom = from; f.timeTo = to; };
         if (f.whenPreset === 'asap') f.when = 'earlier';
         else if (f.whenPreset === 'sameDay') f.when = 'sameDayEarlier';
-        else if (f.whenPreset === 'morning') timeOnly('', '12:00');
-        else if (f.whenPreset === 'evening') timeOnly('18:00', '');
-        else if (f.whenPreset === 'work') timeOnly('18:00', '09:00');
+        else if (f.whenPreset === 'morning') timeOnly('', f.morningTo || '12:00');
+        else if (f.whenPreset === 'evening') timeOnly(f.eveningFrom || '18:00', '');
+        else if (f.whenPreset === 'work') timeOnly(f.workFrom || '18:00', f.workTo || '09:00');
         else if (f.whenPreset === 'custom') f.when = 'range';
       }
       if (f.where === 'list') {
@@ -365,9 +382,9 @@
       }
       if (f.doctor !== 'byName') f.doctorContains = '';
       if (f.when === 'range') {
-        if (f.dateFrom && f.dateFrom === f.dateTo) { f.when = 'onlyDay'; f.day = f.dateFrom; f.dateFrom = ''; f.dateTo = ''; }
+        if (f.dateFrom && f.dateFrom === f.dateTo) { f.when = 'onlyDay'; f.day = f.dateFrom; f.dateFrom = ''; f.dateTo = ''; f.weekdays = null; }
       } else {
-        f.dateFrom = ''; f.dateTo = ''; f.timeFrom = ''; f.timeTo = '';
+        f.dateFrom = ''; f.dateTo = ''; f.timeFrom = ''; f.timeTo = ''; f.weekdays = null;
       }
       return f;
     }
@@ -375,7 +392,7 @@
     return {
       normalizeForm, formFromTarget, filterToTags, cleanTag, tagsToFilter, humanFilter,
       buildTarget, describeTarget, describeDryRunItem, saveConfig, loadConfig, applyBookedUpdate, human, stripCampus, KEY,
-      INQUIRY_PURPOSES, shouldShowThanks, bookedHeadline, specialityPurpose,
+      INQUIRY_PURPOSES, shouldShowThanks, bookedHeadline, specialityPurpose, weekdaysText,
     };
   }
 

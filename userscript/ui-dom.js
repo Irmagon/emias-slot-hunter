@@ -15,13 +15,16 @@
   window.__emiasSlotHunterMounted = true;
 
   const { create, createUiState } = globalThis.EmiasCore;
-  // Запись к врачу без направления пока только в тестовых сборках
-  // (версия с «-test»): перед записью к терапевту и другим врачам ЕМИАС
-  // часто просит анкету о симптомах, а охотник её не заполняет. В
-  // публичной версии этот блок скрыт, пока анкета не будет решена.
-  const SPECIALITY_BOOKING = /-test\./.test(String(globalThis.EmiasCore.VERSION || ''));
   const ui = createUiState();
   const storage = window.localStorage;
+  // Запись к врачу без направления скрыта везде, и в тестовых сборках тоже:
+  // перед записью ЕМИАС часто просит анкету о симптомах, а заполнять её
+  // заранее охотник не будет (медицинская сортировка, риск злоупотребления).
+  // Код оставлен; для проверки разработчиком включается вручную в консоли:
+  // localStorage.setItem('emiasSlotHunter:experiment:speciality', '1').
+  const SPECIALITY_BOOKING = (() => {
+    try { return storage.getItem('emiasSlotHunter:experiment:speciality') === '1'; } catch (e) { return false; }
+  })();
 
   /* ==================== состояние мастера (переменная модуля) ==================== */
   // Ничего отсюда не пишется в хранилище раньше шага 3 — см. requirements.
@@ -174,19 +177,64 @@
   }
 
   /* ==================== звук и уведомление ==================== */
+  // Три коротких сигнала: один тихий писк легко пропустить (комментарий в
+  // канале: «нашлось окно, а я сообщение увидел не сразу»).
   function playBeep() {
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       const ctx = new Ctx();
-      const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.frequency.value = 880;
-      gain.gain.value = 0.2;
-      osc.connect(gain).connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.25);
-      osc.onended = () => ctx.close();
+      gain.gain.value = 0.35;
+      gain.connect(ctx.destination);
+      for (let i = 0; i < 3; i++) {
+        const osc = ctx.createOscillator();
+        osc.frequency.value = 880;
+        osc.connect(gain);
+        osc.start(ctx.currentTime + i * 0.35);
+        osc.stop(ctx.currentTime + i * 0.35 + 0.2);
+        if (i === 2) osc.onended = () => ctx.close();
+      }
     } catch (e) { /* звук необязателен, тихо игнорируем */ }
+  }
+
+  // Разрешение на уведомления браузера спрашиваем, когда человек нажимает
+  // «Запустить охоту»: Firefox молча отклоняет запрос, сделанный не по
+  // нажатию, и раньше уведомление в момент находки просто не появлялось.
+  function askNotificationPermission() {
+    try {
+      if (typeof Notification === 'undefined' || typeof Notification.requestPermission !== 'function') return;
+      if (Notification.permission !== 'default') return;
+      const p = Notification.requestPermission();
+      if (p && typeof p.catch === 'function') p.catch(() => { /* необязательно */ });
+    } catch (e) { /* уведомление необязательно */ }
+  }
+
+  function notificationsDenied() {
+    try { return typeof Notification !== 'undefined' && Notification.permission === 'denied'; } catch (e) { return false; }
+  }
+
+  /* ---- «нужен ответ»: повторяем сигнал и мигаем заголовком вкладки ----
+     Пока висит вопрос «записать?», раз в 6 секунд пищим (если человек не
+     смотрит на страницу) и каждую секунду меняем заголовок вкладки, чтобы
+     её было видно среди других. Всё стихает, как только вопросов не осталось. */
+  const attention = { id: null, title: null, ticks: 0 };
+  function startAttention() {
+    if (attention.id) return;
+    attention.title = document.title;
+    attention.ticks = 0;
+    attention.id = setInterval(() => {
+      if (!Object.keys(pendingConfirms).length) { stopAttention(); return; }
+      attention.ticks++;
+      document.title = attention.ticks % 2 ? '❗ Нужен ответ · ЕМИАС' : attention.title;
+      const looking = typeof document.hasFocus === 'function' && document.hasFocus() && !document.hidden;
+      if (attention.ticks % 6 === 0 && !looking) playBeep();
+    }, 1000);
+  }
+  function stopAttention() {
+    if (attention.id) clearInterval(attention.id);
+    attention.id = null;
+    if (attention.title != null) document.title = attention.title;
+    attention.title = null;
   }
 
   // I8: раньше звук и уведомление были только у booked — у needConfirm их не
@@ -343,6 +391,25 @@
       .esh-log { font-size: 12px; max-height: 160px; overflow: auto; background: #fafafa; border: 1px solid #eee; border-radius: 6px; padding: 6px; }
       .esh-log div { margin-bottom: 4px; }
       .esh-range { display: flex; align-items: center; gap: 6px; margin: 6px 0; font-size: 13px; }
+      .esh-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
+      .esh-chip { border: 1px solid #cfd6e0; background: #fff; color: #333; border-radius: 999px; padding: 6px 11px; font: inherit; font-size: 13px; cursor: pointer; min-height: 34px; }
+      .esh-chip.on { background: #e4effb; border-color: #2e7dd7; color: #1d5fae; font-weight: 600; }
+      .esh-wd { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin: 2px 0 8px; }
+      .esh-wd button { border: 1px solid #cfd6e0; background: #fff; color: #333; border-radius: 8px; padding: 6px 0; font: inherit; font-size: 13px; cursor: pointer; min-height: 34px; }
+      .esh-wd button.on { background: #2e7dd7; border-color: #2e7dd7; color: #fff; }
+      .esh-mhead { display: flex; align-items: center; justify-content: space-between; margin: 4px 0; font-size: 14px; }
+      .esh-mhead button { border: 0; background: none; color: #2e7dd7; font-size: 20px; width: 40px; height: 36px; cursor: pointer; }
+      .esh-mhead button:disabled { color: #c3c8cf; cursor: default; }
+      .esh-cal { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; text-align: center; }
+      .esh-cal .h { font-size: 11px; color: #777; padding: 2px 0; }
+      .esh-cal button { border: 0; background: none; color: #222; font: inherit; font-size: 14px; height: 36px; border-radius: 8px; cursor: pointer; padding: 0; }
+      .esh-cal button:disabled { color: #c3c8cf; cursor: default; }
+      .esh-cal button.in { background: #e4effb; border-radius: 0; }
+      .esh-cal button.edge { background: #2e7dd7; color: #fff; }
+      .esh-cal button.skip { color: #aab0b8; text-decoration: line-through; }
+      .esh-cal button.today { box-shadow: inset 0 0 0 1.5px #2e7dd7; }
+      .esh-sum { font-size: 12px; color: #666; margin: 8px 0 2px; display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+      .esh-link { border: 0; background: none; color: #2e7dd7; font: inherit; font-size: 12px; padding: 0; cursor: pointer; text-decoration: underline; }
       .esh-lines { display: flex; flex-direction: column; gap: 4px; font-size: 15px; margin-top: 8px; }
       .esh-line { line-height: 1.6; }
       .esh-lead { margin-bottom: 2px; }
@@ -941,6 +1008,7 @@
         where: option.address ? 'sameCampus' : 'any', addressContains: '',
         respectTravel: true, mode: 'auto', purpose: 'unwell', afterBooking: 'stop',
         addrAny: [], addrNone: [], doctor: 'any', docAny: [], docNone: [], open: null, whenPreset: 'asap',
+        weekdays: null, calMonth: '', morningTo: '', eveningFrom: '', workFrom: '', workTo: '',
         specPurposeId: null,
     };
   }
@@ -993,17 +1061,121 @@
       || (option.scenario === 'bookDoctor' && !(option.source && option.source.availableResourceId));
   }
 
-  const dm = (iso) => (iso ? iso.slice(8, 10) + '.' + iso.slice(5, 7) : '');
+  /* ---- календарь для «в выбранные даты и время» ----
+     Как на сайтах билетов: первое нажатие — первый день, второе — последний,
+     диапазон подсвечен. Над календарём быстрые кнопки, под ними дни недели
+     («пн и ср могу, вт нет» — снять «Вт»), ниже время дня кнопками с полями
+     «с … до …», которые можно поправить. */
+  const MONTHS_GEN = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+  const MONTHS_NOM = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+  const WD_TITLES = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const dkey = (d) => d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  const dparse = (k) => { const [y, m, d] = String(k).slice(0, 10).split('-').map(Number); return new Date(y, m - 1, d); };
+  const dadd = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+  const dow = (d) => (d.getDay() + 6) % 7;
+  const todayDate = () => { const n = new Date(); return new Date(n.getFullYear(), n.getMonth(), n.getDate()); };
+  const dayMonth = (k) => { const d = dparse(k); return d.getDate() + ' ' + MONTHS_GEN[d.getMonth()]; };
+  function rangeText(a, b) {
+    if (a && b) {
+      if (a === b) return dayMonth(a);
+      const A = dparse(a); const B = dparse(b);
+      return A.getMonth() === B.getMonth() && A.getFullYear() === B.getFullYear() ? `${A.getDate()}–${dayMonth(b)}` : `${dayMonth(a)} – ${dayMonth(b)}`;
+    }
+    if (a) return 'с ' + dayMonth(a);
+    if (b) return 'по ' + dayMonth(b);
+    return '';
+  }
+  const partialWeekdays = (form) => Array.isArray(form.weekdays) && form.weekdays.length > 0 && form.weekdays.length < 7;
+  function timeText(x, y) {
+    if (x && y) return x > y ? `после ${x} или до ${y}` : `${x}–${y}`;
+    if (x) return 'после ' + x;
+    if (y) return 'до ' + y;
+    return '';
+  }
   function customWhenText(form) {
-    const parts = [];
-    const { dateFrom: a, dateTo: b, timeFrom: x, timeTo: y } = form;
-    if (a && b) parts.push(a === b ? dm(a) : `${dm(a)}–${dm(b)}`);
-    else if (a) parts.push('с ' + dm(a));
-    else if (b) parts.push('по ' + dm(b));
-    if (x && y) parts.push(x > y ? `после ${x} или до ${y}` : `${x}–${y}`);
-    else if (x) parts.push('после ' + x);
-    else if (y) parts.push('до ' + y);
-    return parts.join(', ') || WHEN_PRESETS.custom;
+    const parts = [rangeText(form.dateFrom, form.dateTo), partialWeekdays(form) ? ui.weekdaysText(form.weekdays) : '', timeText(form.timeFrom, form.timeTo)];
+    return parts.filter(Boolean).join(', ') || WHEN_PRESETS.custom;
+  }
+
+  function datePanel(form, option, update, quiet) {
+    const today = todayDate();
+    const todayKey = dkey(today);
+    const deadline = option.deadline ? String(option.deadline).slice(0, 10) : null;
+    const month = form.calMonth ? dparse(form.calMonth + '-01') : (form.dateFrom ? dparse(form.dateFrom) : today);
+    const first = new Date(month.getFullYear(), month.getMonth(), 1);
+    const monthKey = (d) => d.getFullYear() + '-' + pad2(d.getMonth() + 1);
+    const wd = partialWeekdays(form) ? form.weekdays.map(Number) : [0, 1, 2, 3, 4, 5, 6];
+    const from = form.dateFrom || ''; const to = form.dateTo || '';
+    const nextMon = dadd(today, 7 - dow(today));
+    const presets = [
+      ['Сегодня', today, today], ['Завтра', dadd(today, 1), dadd(today, 1)],
+      ['Эта неделя', today, dadd(today, 6 - dow(today))], ['Следующая неделя', nextMon, dadd(nextMon, 6)],
+      ['2 недели', today, dadd(today, 13)],
+    ];
+    const out = [];
+    out.push(h('div', { class: 'esh-chips' }, presets.map(([label, a, b]) => h('button', {
+      type: 'button', class: 'esh-chip' + (from === dkey(a) && to === dkey(b) ? ' on' : ''), text: label,
+      onclick: () => update({ dateFrom: dkey(a), dateTo: dkey(b), calMonth: monthKey(a) }),
+    }))));
+    out.push(h('div', { class: 'esh-sublabel', text: 'В какие дни недели можно' }));
+    out.push(h('div', { class: 'esh-wd' }, WD_TITLES.map((title, i) => h('button', {
+      type: 'button', class: wd.includes(i) ? 'on' : '', text: title, 'aria-pressed': String(wd.includes(i)),
+      onclick: () => {
+        const next = wd.includes(i) ? wd.filter((x) => x !== i) : [...wd, i].sort((x, y) => x - y);
+        if (!next.length) return; // хотя бы один день остаётся
+        update({ weekdays: next.length === 7 ? null : next });
+      },
+    }))));
+    const prevDisabled = monthKey(first) <= monthKey(today);
+    out.push(h('div', { class: 'esh-mhead' }, [
+      h('button', { type: 'button', text: '‹', 'aria-label': 'Предыдущий месяц', disabled: prevDisabled,
+        onclick: () => update({ calMonth: monthKey(new Date(first.getFullYear(), first.getMonth() - 1, 1)) }) }),
+      h('b', { text: MONTHS_NOM[first.getMonth()] + ' ' + first.getFullYear() }),
+      h('button', { type: 'button', text: '›', 'aria-label': 'Следующий месяц',
+        onclick: () => update({ calMonth: monthKey(new Date(first.getFullYear(), first.getMonth() + 1, 1)) }) }),
+    ]));
+    const cells = WD_TITLES.map((t) => h('span', { class: 'h', text: t }));
+    for (let i = 0; i < dow(first); i++) cells.push(h('span', {}));
+    for (let d = first; d.getMonth() === first.getMonth(); d = dadd(d, 1)) {
+      const k = dkey(d);
+      const off = k < todayKey || (deadline && k > deadline);
+      const last = to || from;
+      let cls = '';
+      if (from && k >= from && k <= last) cls = !wd.includes(dow(d)) ? 'skip' : (k === from || k === last ? 'edge' : 'in');
+      if (k === todayKey) cls += ' today';
+      cells.push(h('button', {
+        type: 'button', class: cls.trim(), text: String(d.getDate()), disabled: off,
+        onclick: () => {
+          if (!from || to) update({ dateFrom: k, dateTo: '' });
+          else if (k < from) update({ dateFrom: k });
+          else update({ dateTo: k });
+        },
+      }));
+    }
+    out.push(h('div', { class: 'esh-cal' }, cells));
+    let sum;
+    if (!from) sum = 'Нажмите на первый день или на кнопку выше. Можно и без дат: только дни недели или время.';
+    else if (!to) sum = 'Теперь нажмите на последний день. Один день: нажмите на него ещё раз.';
+    else {
+      let n = 0;
+      for (let d = dparse(from); dkey(d) <= to; d = dadd(d, 1)) if (wd.includes(dow(d))) n++;
+      sum = 'Итого: ' + n + ' ' + (n % 100 > 10 && n % 100 < 20 ? 'дней' : n % 10 === 1 ? 'день' : n % 10 >= 2 && n % 10 <= 4 ? 'дня' : 'дней');
+    }
+    out.push(h('div', { class: 'esh-sum' }, [
+      h('span', { text: sum }),
+      from ? h('button', { type: 'button', class: 'esh-link', text: 'сбросить даты', onclick: () => update({ dateFrom: '', dateTo: '' }) }) : null,
+    ]));
+    const TIMES = [['любое', '', ''], ['утром', '', '12:00'], ['днём', '12:00', '18:00'], ['вечером', '18:00', '']];
+    out.push(h('div', { class: 'esh-sublabel', text: 'Время дня' }));
+    out.push(h('div', { class: 'esh-chips' }, TIMES.map(([label, x, y]) => h('button', {
+      type: 'button', class: 'esh-chip' + ((form.timeFrom || '') === x && (form.timeTo || '') === y ? ' on' : ''), text: label,
+      onclick: () => update({ timeFrom: x, timeTo: y }),
+    }))));
+    const tinput = (key) => h('input', { type: 'time', value: form[key] || '', onchange: (e) => quiet({ [key]: e.target.value }) });
+    out.push(h('div', { class: 'esh-range' }, [h('span', { text: 'с' }), tinput('timeFrom'), h('span', { text: 'до' }), tinput('timeTo')]));
+    out.push(h('p', { class: 'esh-note', text: 'Время можно поправить, например «до 11:00».' + (option.current ? ' С датами перенесу в эти дни, даже если они позже текущей записи.' : '') }));
+    return out;
   }
   const joinList = (any, none, empty) => {
     const a = (any || []).join(' или ');
@@ -1051,19 +1223,27 @@
     const whenOpts = [
       ['asap', option.current ? 'раньше, чем сейчас' : 'как можно раньше'],
       ...(option.current ? [['sameDay', WHEN_PRESETS.sameDay]] : []),
-      ['morning', 'только утром, до 12:00'], ['evening', 'только вечером, после 18:00'],
+      ['morning', 'только утром'], ['evening', 'только вечером'],
       ['work', 'до или после работы'], ['custom', 'в выбранные даты и время…'],
     ];
-    const input = (type, key) => h('input', { type, value: form[key] || '', onchange: (e) => quiet({ [key]: e.target.value }) });
-    const range = (label, from, to, toWord) => h('div', { class: 'esh-range' }, [h('span', { text: label }), from, h('span', { text: toWord }), to]);
-    const whenText = preset === 'custom' ? customWhenText(form) : preset === 'asap' && option.current ? 'раньше, чем сейчас' : WHEN_PRESETS[preset];
+    // Утро, вечер и «до или после работы» по умолчанию готовые (до 12:00,
+    // после 18:00), но границу можно поправить прямо в открытом пункте.
+    const tbound = (key, def) => h('input', { type: 'time', value: form[key] || def, onchange: (e) => quiet({ [key]: e.target.value }) });
+    const bound = (...parts) => h('div', { class: 'esh-range' }, parts.map((p) => (typeof p === 'string' ? h('span', { text: p }) : p)));
+    const whenText = preset === 'custom' ? customWhenText(form)
+      : preset === 'asap' && option.current ? 'раньше, чем сейчас'
+      : preset === 'morning' ? `утром, до ${form.morningTo || '12:00'}`
+      : preset === 'evening' ? `вечером, после ${form.eveningFrom || '18:00'}`
+      : preset === 'work' ? `до ${form.workTo || '09:00'} или после ${form.workFrom || '18:00'}`
+      : WHEN_PRESETS[preset];
+    const whenExtra = preset === 'custom' ? datePanel(form, option, update, quiet)
+      : preset === 'morning' ? [bound('до', tbound('morningTo', '12:00'))]
+      : preset === 'evening' ? [bound('после', tbound('eveningFrom', '18:00'))]
+      : preset === 'work' ? [bound('до', tbound('workTo', '09:00'), 'или после', tbound('workFrom', '18:00'))]
+      : null;
     item('when', null, whenText, ',', whenOpts, preset,
-      (v) => update({ whenPreset: v, open: v === 'custom' ? 'when' : null }),
-      preset === 'custom' ? [
-        range('даты с', input('date', 'dateFrom'), input('date', 'dateTo'), 'по'),
-        range('время с', input('time', 'timeFrom'), input('time', 'timeTo'), 'до'),
-        h('p', { class: 'esh-note', text: 'Можно указать только даты, только время или и то и другое. Для одного дня поставьте одну и ту же дату в оба поля.' + (option.current ? ' С датами перенесу в эти дни, даже если они позже текущей записи.' : '') }),
-      ] : null);
+      (v) => update({ whenPreset: v, open: ['custom', 'morning', 'evening', 'work'].includes(v) ? 'when' : null }),
+      whenExtra);
 
     // где
     const where = form.where === 'contains' ? 'list' : form.where;
@@ -1122,7 +1302,7 @@
 
     card.appendChild(lines);
     card.appendChild(h('p', { class: 'esh-note esh-lines-note', text: form.mode === 'confirm'
-      ? 'Вопрос появится в этой вкладке, на ответ будет 60 секунд.'
+      ? 'Вопрос появится в этой вкладке: охотник пискнет, замигает заголовком вкладки и покажет уведомление браузера. На ответ будет 60 секунд.'
       : 'О свежей записи уведомление придёт как обычно: в самом приложении ЕМИАС и на электронную почту.' }));
 
     const errorEl = h('p', { class: 'esh-warn', text: error || '', hidden: !error });
@@ -1134,7 +1314,7 @@
   function stepTwoError(option, form) {
     if (option.scenario === 'bookSpeciality' && option.purposesError) return option.purposesError;
     if (form.whenPreset === 'custom' || (!form.whenPreset && form.when === 'range')) {
-      if (!form.dateFrom && !form.dateTo && !form.timeFrom && !form.timeTo) return 'укажите даты или время';
+      if (!form.dateFrom && !form.dateTo && !form.timeFrom && !form.timeTo && !partialWeekdays(form)) return 'выберите даты, дни недели или время';
       if (form.dateFrom && form.dateTo && form.dateFrom > form.dateTo) return 'дата «с» позже даты «по»';
     }
     const has = (list, draft) => (list || []).length > 0 || !!ui.cleanTag(draft || '');
@@ -1161,6 +1341,9 @@
     dom.panel.appendChild(h('h3', { text: wizard.editing ? 'Изменить условия. Шаг 2 из 3' : 'Шаг 2 из 3. Условия' }));
     const banner = editBanner();
     if (banner) dom.panel.appendChild(banner);
+    // Запас по времени зашит в каждую цель (minLeadMs и travelOk), но его не
+    // было видно, и люди просили «не раньше чем через час».
+    dom.panel.appendChild(h('p', { class: 'esh-note esh-buffer', text: '⏱ Окошки ближе чем через 2 часа охотник пропускает, чтобы вы успели доехать. Если в тот же день есть другая запись, он оставит время на дорогу между ними.' }));
     if (wizard.editing && wizard.editNotRestored && wizard.editNotRestored.length) {
       dom.panel.appendChild(h('p', { class: 'esh-warn', text: `Не смог точно восстановить прежние условия: ${wizard.editNotRestored.join(', ')}. Проверьте их. Как было и как станет, покажу на следующем шаге.` }));
     }
@@ -1250,12 +1433,17 @@
     dom.panel.appendChild(h('p', {}, 'Ищу, а вы можете заниматься своими делами. Когда запишу, значок станет ✅ и придёт уведомление от ЕМИАС.'));
     const titles = (wizard.builtTargets || []).map((t) => t.title).join(', ');
     if (titles) dom.panel.appendChild(h('p', { class: 'esh-note', text: 'Ищу: ' + titles }));
+    if ((wizard.builtTargets || []).some((t) => t.mode === 'confirm') && notificationsDenied()) {
+      dom.panel.appendChild(h('p', { class: 'esh-warn', text: 'Уведомления браузера для этого сайта выключены, поэтому о вопросе «записать?» охотник сообщит только звуком и заголовком вкладки. Включить: значок слева в адресной строке → «Уведомления» → «Разрешить».' }));
+    }
     dom.panel.appendChild(h('div', { class: 'esh-btns' }, [
       h('button', { class: 'esh-btn primary', text: 'Понятно', onclick: hidePanel }),
     ]));
   }
 
   async function onStart() {
+    // До первого await: браузер считает это ответом на нажатие кнопки.
+    if ((wizard.builtTargets || []).length) askNotificationPermission();
     // C1: защита от запуска по пустому списку целей (например, если сюда
     // всё же попали с испорченным состоянием мастера) — без неё в настройки
     // тихо сохранился бы targets: [] при зелёном значке.
@@ -1432,6 +1620,7 @@
     }, 1000);
     pendingConfirms[targetId] = { payload, expiresAt: payload.expiresAt, tickId, node: null };
     renderConfirmCard(targetId);
+    startAttention();
   }
 
   function removeConfirmCard(targetId) {
