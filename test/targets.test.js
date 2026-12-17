@@ -647,3 +647,25 @@ test('холостой прогон: адрес в списке врачей ч�
 test('адрес с двойным или неразрывным пробелом подходит под фильтр', () => {
   assert.ok(filters.addressMatches('улица  Тестовая,\u00a0д. 3, к. 1', 'улица Тестовая, д. 3'));
 });
+
+// issue #21: перенос записи по направлению, даты на шаге 2 «с 21.12». Охотник
+// просил у ЕМИАС расписание с dateFrom = 21.12, и ЕМИАС отвечал
+// SA_REFERRAL_FOR_FUTURE («Запись по этому направлению будет доступна с …»).
+// Теперь период всегда с сегодняшнего дня, а дни раньше выбранной даты
+// отсекает сам охотник.
+test('перенос с датами «с … по …» в будущем: у ЕМИАС просим расписание с сегодня, лишние дни отсекаем сами', async () => {
+  const api = fakeApi([
+    ['v5/saOrchestrator/getDoctorsInfo', { ok: true, json: doctorsV5 }],
+    ['getAvailableResourceScheduleInfo', { ok: true, json: schedule }],
+  ]);
+  const t = createTargets({ api, filters, util });
+  const target = { ...labTarget, scenario: 'shiftLdp', current: '2026-10-07T12:50:00+03:00', anyTime: true,
+    dateFrom: '2026-09-25', dateTo: '2026-10-02',
+    source: { appointmentId: 700000000003, referralId: 900000000002, ldpTypeId: 599925 } };
+  const r = await t.search(target, { now: NOW, appointments: [] });
+  const scheduleCall = api.calls.find((c) => c.path.includes('getAvailableResourceScheduleInfo'));
+  assert.equal(scheduleCall.body.period.dateFrom, '2026-09-23', 'с сегодняшнего дня, а не с выбранной даты');
+  assert.equal(scheduleCall.body.period.dateTo, '2026-10-02');
+  assert.equal(r.candidates.length, 0, 'окошки 24.09 раньше выбранной даты 25.09');
+  assert.ok(r.rejected.some((x) => /раньше выбранной даты/.test(x.reason || '')), 'причина отсева понятна');
+});

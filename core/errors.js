@@ -30,8 +30,21 @@
       SA_APPOINTMENT_CANNOT_BE_CANCELED: { message: 'ЕМИАС не даёт перенести эту запись: приём начался, запись отменена или перенос запрещён. Цель остановлена.', action: 'stopTarget' },
     };
 
+    // Дата из описания ошибки ЕМИАС («… будет доступна с 2026-12-21»).
+    function dateFromText(text) {
+      const m = String(text || '').match(/(20\d\d)-(\d\d)-(\d\d)/);
+      return m ? `${Number(m[3])}.${m[2]}.${m[1]}` : null;
+    }
+
     function explain({ status, code, text }) {
       if (code && KNOWN[code]) return KNOWN[code];
+      // Направление начнёт действовать позже: ждём, а не пугаем человека
+      // «непонятным ответом». Охотник сам больше не просит у ЕМИАС будущих дат
+      // (см. period в targets.js), так что это про настоящее будущее направление.
+      if (code === 'SA_REFERRAL_FOR_FUTURE') {
+        const when = dateFromText(text);
+        return { message: `ЕМИАС пока не открывает запись по этому направлению${when ? ', она будет доступна с ' + when : ''}. Подожду и проверю снова.`, action: 'wait' };
+      }
       // I4: в реальном пути 401 сюда не доходит — core/api.js сам перехватывает
       // 401 до вызова explain() (один раз продлевает сессию и повторяет запрос,
       // а при повторном 401 сразу бросает SessionError с тем же по смыслу

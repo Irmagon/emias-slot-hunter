@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ЕМИАС: охотник за слотами
 // @namespace    https://github.com/polinalamponi/emias-slot-hunter
-// @version      0.1.8
+// @version      0.1.8.1
 // @description  Следит за расписанием ЕМИАС и ловит освободившиеся слоты: записывает по направлению и переносит записи на более раннее время
 // @author       polinalamponi
 // @homepageURL  https://github.com/polinalamponi/emias-slot-hunter
@@ -22,7 +22,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = '0.1.8';
+  const VERSION = '0.1.8.1';
   const TZ = 'Europe/Moscow';
 
   function createUtil() {
@@ -79,8 +79,21 @@
       SA_APPOINTMENT_CANNOT_BE_CANCELED: { message: 'ЕМИАС не даёт перенести эту запись: приём начался, запись отменена или перенос запрещён. Цель остановлена.', action: 'stopTarget' },
     };
 
+    // Дата из описания ошибки ЕМИАС («… будет доступна с 2026-12-21»).
+    function dateFromText(text) {
+      const m = String(text || '').match(/(20\d\d)-(\d\d)-(\d\d)/);
+      return m ? `${Number(m[3])}.${m[2]}.${m[1]}` : null;
+    }
+
     function explain({ status, code, text }) {
       if (code && KNOWN[code]) return KNOWN[code];
+      // Направление начнёт действовать позже: ждём, а не пугаем человека
+      // «непонятным ответом». Охотник сам больше не просит у ЕМИАС будущих дат
+      // (см. period в targets.js), так что это про настоящее будущее направление.
+      if (code === 'SA_REFERRAL_FOR_FUTURE') {
+        const when = dateFromText(text);
+        return { message: `ЕМИАС пока не открывает запись по этому направлению${when ? ', она будет доступна с ' + when : ''}. Подожду и проверю снова.`, action: 'wait' };
+      }
       // I4: в реальном пути 401 сюда не доходит — core/api.js сам перехватывает
       // 401 до вызова explain() (один раз продлевает сессию и повторяет запрос,
       // а при повторном 401 сразу бросает SessionError с тем же по смыслу
@@ -814,9 +827,16 @@
     // сегодня», и охотник неделями смотрел на один день, ничего не находя и
     // не сообщая об этом. Теперь в этом случае берём deadline цели (срок
     // действия направления), а если и его нет — смотрим на 30 дней вперёд.
+    //
+    // Начало периода — всегда сегодня, даже если человек выбрал даты позже.
+    // Будущее dateFrom ЕМИАС понимает как «направление действует только с
+    // этой даты» и для записи по направлению отвечает SA_REFERRAL_FOR_FUTURE
+    // («Запись по этому направлению будет доступна с …», issue #21), так что
+    // поиск не работал вовсе. Окошки раньше выбранной даты отсекает сам
+    // охотник (filters.pickSlots, «раньше выбранной даты»).
     const period = (t, now) => {
       const today = util.mskDate(new Date(now));
-      const dateFrom = t.dateFrom && t.dateFrom > today ? t.dateFrom : today;
+      const dateFrom = today;
       const explicitLast = t.onlyDay || (t.current && !t.anyTime ? t.current.slice(0, 10) : t.dateTo) || t.dateTo;
       const defaultHorizon = () => util.mskDate(new Date(now + 30 * 24 * 3600000));
       const last = explicitLast || t.deadline || defaultHorizon();

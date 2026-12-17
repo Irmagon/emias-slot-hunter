@@ -94,3 +94,12 @@ test('SA_APPOINTMENT_CANNOT_BE_CANCELED останавливает цель по
   assert.match(r.message, /не даёт перенести/);
   assert.doesNotMatch(r.message, /Непонятный/);
 });
+
+// issue #21: ЕМИАС отвечает так на поиск с будущей датой начала периода.
+test('SA_REFERRAL_FOR_FUTURE: понятное «подожду» с датой, а не «непонятный ответ»', () => {
+  const text = JSON.stringify({ error: { code: 'SA_REFERRAL_FOR_FUTURE', description: 'Запись по этому направлению будет доступна с 2026-12-21', type: 'BUSINESS' } });
+  const r = e.explain({ status: 400, code: 'SA_REFERRAL_FOR_FUTURE', text });
+  assert.equal(r.action, 'wait');
+  assert.match(r.message, /будет доступна с 21\.12\.2026/);
+  assert.doesNotMatch(r.message, /Непонятный/);
+});

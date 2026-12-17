@@ -2,7 +2,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = '0.1.8';
+  const VERSION = '0.1.8.1';
   const TZ = 'Europe/Moscow';
 
   function createUtil() {

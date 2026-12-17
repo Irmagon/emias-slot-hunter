@@ -81,9 +81,16 @@
     // сегодня», и охотник неделями смотрел на один день, ничего не находя и
     // не сообщая об этом. Теперь в этом случае берём deadline цели (срок
     // действия направления), а если и его нет — смотрим на 30 дней вперёд.
+    //
+    // Начало периода — всегда сегодня, даже если человек выбрал даты позже.
+    // Будущее dateFrom ЕМИАС понимает как «направление действует только с
+    // этой даты» и для записи по направлению отвечает SA_REFERRAL_FOR_FUTURE
+    // («Запись по этому направлению будет доступна с …», issue #21), так что
+    // поиск не работал вовсе. Окошки раньше выбранной даты отсекает сам
+    // охотник (filters.pickSlots, «раньше выбранной даты»).
     const period = (t, now) => {
       const today = util.mskDate(new Date(now));
-      const dateFrom = t.dateFrom && t.dateFrom > today ? t.dateFrom : today;
+      const dateFrom = today;
       const explicitLast = t.onlyDay || (t.current && !t.anyTime ? t.current.slice(0, 10) : t.dateTo) || t.dateTo;
       const defaultHorizon = () => util.mskDate(new Date(now + 30 * 24 * 3600000));
       const last = explicitLast || t.deadline || defaultHorizon();
