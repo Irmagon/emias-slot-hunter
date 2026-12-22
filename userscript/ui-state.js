@@ -71,20 +71,29 @@
         // значит, без ограничения, и поля в цели нет.
         ...(Array.isArray(form.weekdays) && form.weekdays.length > 0 && form.weekdays.length < 7
           ? { weekdays: [...new Set(form.weekdays.map(Number))].sort((a, b) => a - b) } : {}),
+        // Своё время у каждого дня недели (normalizeForm кладёт его, только
+        // если у отмеченных дней оно разное; одинаковое — в timeFrom/timeTo).
+        ...(form.dayTimes && Object.keys(form.dayTimes).length ? { dayTimes: cloneDayTimes(form.dayTimes) } : {}),
         addressContains: form.where === 'sameCampus' ? stripCampus(option.address)
           : form.where === 'contains' ? (form.addressContains || null) : null,
+        // Адреса, отмеченные галочками в списке из ЕМИАС: сравниваются целиком.
+        ...(form.where === 'pick' ? { addressIn: [...new Set((form.addrPick || []).map((a) => String(a).trim()).filter(Boolean))] } : {}),
         prefer: form.preferUntil ? { until: form.preferUntil, timeTo: form.preferTimeTo || null } : null,
         near: form.nearStart && form.nearEnd ? { start: form.nearStart, end: form.nearEnd } : null,
         // Запас на дорогу между записями — всегда (см. travelOk в core/filters.js):
         // галку в мастере убрали, снимать её смысла нет.
         respectTravel: true,
         doctorContains: (form.doctorContains || '').trim() || null,
+        // Врачи, отмеченные галочками в списке из ЕМИАС: номер врача и ФИО.
+        ...(form.doctor === 'pick' ? { doctorIn: cleanDoctors(form.docPick) } : {}),
         travelMs: 60 * 60000,
         minLeadMs: 2 * 60 * 60000,
         // По умолчанию после первой записи останавливаемся: время приёма не
         // должно неожиданно «уезжать». «Искать ещё раньше» — явный выбор.
         keepImproving: option.scenario !== 'bookReferral' && form.afterBooking === 'improve',
-        mode: form.mode === 'confirm' ? 'confirm' : 'auto',
+        // Без направления охотник только сообщает о свободном окошке:
+        // перед записью ЕМИАС спрашивает о самочувствии, отвечает человек.
+        mode: option.scenario === 'bookSpeciality' ? 'notify' : form.mode === 'confirm' ? 'confirm' : 'auto',
         purpose: option.scenario === 'bookSpeciality' ? specialityPurpose(option, form)
           : (option.source && option.source.needPurpose) ? (() => {
             const chosen = INQUIRY_PURPOSES[form.purpose === 'documents' ? 'documents' : 'unwell'];
@@ -113,9 +122,89 @@
 
     // «кроме вт» или «только пн, ср»: что короче.
     const WD_SHORT = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
+
+    // Время одной строкой: «10:00–14:00», «до 11:00», «после 18:00» и
+    // «после 18:00 или до 9:00» (с позже до: до и после работы).
+    function timeText(x, y) {
+      if (x && y) return x > y ? `после ${x} или до ${y}` : `${x}–${y}`;
+      if (x) return 'после ' + x;
+      if (y) return 'до ' + y;
+      return '';
+    }
+    const cloneDayTimes = (dt) => {
+      const out = {};
+      for (const [k, v] of Object.entries(dt || {})) out[String(k)] = { from: (v && v.from) || '', to: (v && v.to) || '' };
+      return out;
+    };
+    // Строки «часы по дням» мастера: отмечен ли день и его время. Своё время
+    // дня (form.dayTimes) или, если его нет, общее (form.timeFrom/timeTo).
+    function dayRows(form) {
+      const f = form || {};
+      const on = Array.isArray(f.weekdays) && f.weekdays.length ? f.weekdays.map(Number) : [0, 1, 2, 3, 4, 5, 6];
+      return [0, 1, 2, 3, 4, 5, 6].map((i) => {
+        const own = f.dayTimes && f.dayTimes[String(i)];
+        return { on: on.includes(i), from: own ? own.from || '' : f.timeFrom || '', to: own ? own.to || '' : f.timeTo || '' };
+      });
+    }
+    // Кнопки времени мастера: одно время у всех отмеченных дней.
+    const TIME_CHIPS = [
+      ['any', 'любое', '', ''],
+      ['morning', 'утром', '', '12:00'],
+      ['day', 'днём', '12:00', '18:00'],
+      ['evening', 'вечером', '18:00', ''],
+    ];
+    // Какая кнопка времени нажата. «Своё…», если его выбрали явно
+    // (form.timeChip) или время не совпадает ни с одной готовой кнопкой.
+    function timeChipOf(form) {
+      const f = form || {};
+      if (f.timeChip === 'own') return 'own';
+      const c = TIME_CHIPS.find(([, , a, b]) => (f.timeFrom || '') === a && (f.timeTo || '') === b);
+      return c ? c[0] : 'own';
+    }
+    // «пн до 11:00; ср после 18:00; чт, пт в любое время»: дни с одинаковым
+    // временем вместе, в порядке недели.
+    function dayTimesText(dayTimes, weekdays) {
+      const days = Array.isArray(weekdays) && weekdays.length ? weekdays.map(Number) : [0, 1, 2, 3, 4, 5, 6];
+      const groups = [];
+      for (const i of [...new Set(days)].sort((a, b) => a - b)) {
+        const v = (dayTimes && dayTimes[String(i)]) || {};
+        const text = timeText(v.from, v.to) || 'в любое время';
+        const g = groups.find((x) => x.text === text);
+        if (g) g.days.push(WD_SHORT[i]); else groups.push({ text, days: [WD_SHORT[i]] });
+      }
+      return groups.map((g) => `${g.days.join(', ')} ${g.text}`).join('; ');
+    }
+    // Отмеченные врачи без повторов: { id, name }.
+    function cleanDoctors(list) {
+      const out = [];
+      for (const d of list || []) {
+        if (!d || (d.id == null && !d.name)) continue;
+        const id = d.id != null ? String(d.id) : null;
+        if (id && out.some((x) => x.id === id)) continue;
+        out.push({ id, name: String(d.name || '').trim() });
+      }
+      return out;
+    }
+    // Врачи из списка для описания: один-два по фамилиям, больше числом.
+    function doctorInText(list) {
+      const a = (list || []).map((d) => d && d.name).filter(Boolean);
+      const n = (list || []).length;
+      if (!n) return 'врач: не выбран';
+      if (n <= 2 && a.length === n) return (n === 1 ? 'к врачу ' : 'к врачам ') + a.join(' или ');
+      return `к ${n} ${plural(n, ['врачу', 'врачам', 'врачам'])} из списка`;
+    }
+    // Адреса из списка для описания: один-два по именам, больше числом.
+    function addressInText(list) {
+      const a = (list || []).filter(Boolean);
+      if (!a.length) return 'адрес: не выбран';
+      if (a.length <= 2) return 'адрес: ' + a.join(' или ');
+      return `по ${a.length} ${plural(a.length, ['адресу', 'адресам', 'адресам'])} из списка`;
+    }
     function weekdaysText(list) {
       const on = [...new Set(list.map(Number))].filter((i) => i >= 0 && i < 7).sort((a, b) => a - b);
       const off = [0, 1, 2, 3, 4, 5, 6].filter((i) => !on.includes(i));
+      if (on.join() === '0,1,2,3,4') return 'по будням';
+      if (on.join() === '5,6') return 'по выходным';
       return off.length <= on.length ? 'кроме ' + off.map((i) => WD_SHORT[i]).join(', ') : 'только ' + on.map((i) => WD_SHORT[i]).join(', ');
     }
 
@@ -143,26 +232,36 @@
         else if (!t.current && !t.near) parts.push('в ближайшие дни');
       }
 
-      if (Array.isArray(t.weekdays) && t.weekdays.length && t.weekdays.length < 7) parts.push(weekdaysText(t.weekdays));
-      if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) parts.push(`время после ${t.timeFrom} или до ${t.timeTo}`);
+      const hasDayTimes = t.dayTimes && Object.keys(t.dayTimes).length;
+      if (hasDayTimes) parts.push(dayTimesText(t.dayTimes, t.weekdays));
+      else if (Array.isArray(t.weekdays) && t.weekdays.length && t.weekdays.length < 7) parts.push(weekdaysText(t.weekdays));
+      if (hasDayTimes) { /* время уже названо по дням */ }
+      else if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) parts.push(`время после ${t.timeFrom} или до ${t.timeTo}`);
       else if (t.timeFrom && t.timeTo) parts.push(`время с ${t.timeFrom} до ${t.timeTo}`);
       else if (t.timeFrom) parts.push(`время после ${t.timeFrom}`);
       else if (t.timeTo) parts.push(`время до ${t.timeTo}`);
       if (t.addressContains) parts.push(`адрес: ${humanFilter(t.addressContains)}`);
+      if (Array.isArray(t.addressIn)) parts.push(addressInText(t.addressIn));
       if (t.doctorContains) parts.push(`врач: ${humanFilter(t.doctorContains)}`);
+      if (Array.isArray(t.doctorIn)) parts.push(doctorInText(t.doctorIn));
       if (t.prefer) {
         let preferText = `сначала предпочитаю до ${dayHuman(t.prefer.until)}`;
         if (t.prefer.timeTo) preferText += `, до ${t.prefer.timeTo}`;
         parts.push(preferText);
       }
       if (t.purpose) parts.push(`цель визита: ${purposeTitle(t.purpose)}`);
-      parts.push(t.mode === 'confirm' ? 'уточняю перед записью' : 'записываю сразу');
-      parts.push(t.keepImproving ? 'после записи ищу ещё раньше' : 'после записи останавливаюсь');
+      if (t.mode === 'notify' && t.scenario === 'bookSpeciality') {
+        parts.push('сообщаю о свободном окошке, записываетесь вы');
+        parts.push(t.keepImproving ? 'после вашей записи ищу ещё раньше и переношу' : 'после вашей записи останавливаюсь');
+      } else {
+        parts.push(t.mode === 'confirm' ? 'уточняю перед записью' : 'записываю сразу');
+        parts.push(t.keepImproving ? 'после записи ищу ещё раньше' : 'после записи останавливаюсь');
+      }
 
       // bookDoctor и bookLdp — запись по направлению без текущей записи, для неё
       // отдельная формулировка «Запишу к <специальность> / на <исследование> по
       // направлению до <дата>» вместо общего «<title>: …» — дата уже учтена в head.
-      if (t.scenario === 'bookSpeciality') return `Запишу к врачу «${t.title}» без направления, ${parts.join(', ')}`;
+      if (t.scenario === 'bookSpeciality') return `${t.mode === 'notify' ? 'Найду окошко' : 'Запишу'} к врачу «${t.title}» без направления, ${parts.join(', ')}`;
       if (byReferral) {
         const last = t.dateTo || t.deadline || null;
         const head = `Запишу ${t.scenario === 'bookLdp' ? 'на' : 'к'} ${t.title} по направлению` + (last ? ` до ${dayHuman(last)}` : '');
@@ -177,6 +276,7 @@
       if (item.blocked) head = `${item.title}: сам охотник записать не сможет`;
       else if (item.paused) head = `${item.title}: не успел проверить, ЕМИАС попросил паузу. Проверю на следующем цикле`;
       else if (item.waiting) head = `${item.title}: подходящих окошек пока нет, жду`;
+      else if (item.would && item.notify) head = `${item.title}: сообщил бы о свободном окошке ${human(item.would.startTime)} · ${item.would.address}${item.would.name ? ' · ' + item.would.name : ''}`;
       else if (item.would) head = `${item.title}: записал бы на ${human(item.would.startTime)} · ${item.would.address}`;
       // Цель уже выполнена (например, запись к этому врачу уже есть): причина в заметке.
       else head = `${item.title}: искать не нужно`;
@@ -324,26 +424,28 @@
         Object.assign(f, { whenPreset: 'custom', dateFrom: t.onlyDay, dateTo: t.onlyDay, timeFrom: tf, timeTo: tt });
       } else if (t.onlyDay && t.current) {
         f.whenPreset = 'sameDay';
-      } else if (t.dateFrom || t.dateTo || (Array.isArray(t.weekdays) && t.weekdays.length)) {
+      } else if (t.dateFrom || t.dateTo || (Array.isArray(t.weekdays) && t.weekdays.length) || tf || tt
+        || (t.dayTimes && Object.keys(t.dayTimes).length)) {
+        // «Только утром» и подобные старые варианты тоже сюда: в мастере
+        // 0.1.10 это часы по дням, одинаковые у всех дней.
         Object.assign(f, { whenPreset: 'custom', dateFrom: t.dateFrom || '', dateTo: t.dateTo || '', timeFrom: tf, timeTo: tt });
-      } else if (!tf && tt) Object.assign(f, { whenPreset: 'morning', morningTo: tt });
-      else if (tf && !tt) Object.assign(f, { whenPreset: 'evening', eveningFrom: tf });
-      else if (tf && tt && tf > tt) Object.assign(f, { whenPreset: 'work', workFrom: tf, workTo: tt });
-      else if (tf || tt) Object.assign(f, { whenPreset: 'custom', dateFrom: '', dateTo: '', timeFrom: tf, timeTo: tt });
-      else f.whenPreset = 'asap';
+      } else f.whenPreset = 'asap';
       f.weekdays = Array.isArray(t.weekdays) && t.weekdays.length ? [...t.weekdays] : null;
+      f.dayTimes = t.dayTimes && Object.keys(t.dayTimes).length ? cloneDayTimes(t.dayTimes) : null;
 
-      if (!t.addressContains) f.where = 'any';
+      if (Array.isArray(t.addressIn)) Object.assign(f, { where: 'pick', addrPick: [...t.addressIn] });
+      else if (!t.addressContains) f.where = 'any';
       else if (option && option.address && t.addressContains === stripCampus(option.address)) f.where = 'sameCampus';
       else {
         const tags = filterToTags(t.addressContains);
         Object.assign(f, { where: 'list', addrAny: tags.any, addrNone: tags.none });
       }
-      if (t.doctorContains) {
+      if (Array.isArray(t.doctorIn)) Object.assign(f, { doctor: 'pick', docPick: cleanDoctors(t.doctorIn) });
+      else if (t.doctorContains) {
         const tags = filterToTags(t.doctorContains);
         Object.assign(f, { doctor: 'byName', docAny: tags.any, docNone: tags.none });
       } else f.doctor = 'any';
-      f.mode = t.mode === 'confirm' ? 'confirm' : 'auto';
+      f.mode = t.mode === 'confirm' ? 'confirm' : t.mode === 'notify' ? 'notify' : 'auto';
       f.afterBooking = t.keepImproving ? 'improve' : 'stop';
       if (t.prefer) { f.preferUntil = t.prefer.until; f.preferTimeTo = t.prefer.timeTo || ''; }
       if (t.near) { f.nearStart = t.near.start; f.nearEnd = t.near.end; }
@@ -355,6 +457,34 @@
       return f;
     }
 
+    // Форма, сохранённая мастером до 0.1.10: «только утром», «только
+    // вечером» и «до или после работы» теперь часы по дням, одинаковые у
+    // всех дней. Остальное как было.
+    function upgradeForm(form) {
+      const f = { ...(form || {}) };
+      const conv = {
+        morning: ['', f.morningTo || '12:00'],
+        evening: [f.eveningFrom || '18:00', ''],
+        work: [f.workFrom || '18:00', f.workTo || '09:00'],
+      }[f.whenPreset];
+      if (conv) Object.assign(f, { whenPreset: 'custom', dateFrom: '', dateTo: '', weekdays: null, dayTimes: null, timeFrom: conv[0], timeTo: conv[1] });
+      delete f.morningTo; delete f.eveningFrom; delete f.workFrom; delete f.workTo;
+      if (f.where === 'contains') f.where = 'list';
+      if (!Array.isArray(f.addrPick)) f.addrPick = [];
+      if (!Array.isArray(f.docPick)) f.docPick = [];
+      return f;
+    }
+
+    // Старый фильтр адреса «Подходят / Кроме» → галочки у подходящих адресов
+    // из списка ЕМИАС. matches — addressMatches из ядра.
+    function pickFromTags(addresses, any, none, matches) {
+      const filter = tagsToFilter(any, none);
+      if (!filter) return [];
+      return (addresses || []).filter((a) => matches(a, filter));
+    }
+
+    const weekdayOfKey = (ymd) => { const [y, m, d] = String(ymd).slice(0, 10).split('-').map(Number); return (new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 6) % 7; };
+
     function normalizeForm(form) {
       const f = { ...(form || {}) };
       // Готовые варианты «когда» из мастера (фраза на шаге 2) → when и время.
@@ -365,7 +495,7 @@
         // Границу можно поправить в мастере («утром, до 11:00»). Она живёт в
         // своих полях (morningTo, eveningFrom, workFrom/workTo), а не в
         // timeFrom/timeTo: там могло остаться время от «своих дат».
-        const timeOnly = (from, to) => { f.when = 'range'; f.dateFrom = ''; f.dateTo = ''; f.weekdays = null; f.timeFrom = from; f.timeTo = to; };
+        const timeOnly = (from, to) => { f.when = 'range'; f.dateFrom = ''; f.dateTo = ''; f.weekdays = null; f.dayTimes = null; f.timeFrom = from; f.timeTo = to; };
         if (f.whenPreset === 'asap') f.when = 'earlier';
         else if (f.whenPreset === 'sameDay') f.when = 'sameDayEarlier';
         else if (f.whenPreset === 'morning') timeOnly('', f.morningTo || '12:00');
@@ -382,10 +512,25 @@
       }
       if (f.doctor !== 'byName') f.doctorContains = '';
       if (f.when === 'range') {
-        if (f.dateFrom && f.dateFrom === f.dateTo) { f.when = 'onlyDay'; f.day = f.dateFrom; f.dateFrom = ''; f.dateTo = ''; f.weekdays = null; }
+        // Часы по дням: у отмеченных дней одинаковое время → общее
+        // timeFrom/timeTo, как раньше; разное → dayTimes по каждому дню.
+        const rows = dayRows(f);
+        const single = f.dateFrom && f.dateFrom === f.dateTo;
+        const days = single ? [weekdayOfKey(f.dateFrom)] : rows.map((r, i) => (r.on ? i : -1)).filter((i) => i >= 0);
+        const same = days.every((i) => rows[i].from === rows[days[0]].from && rows[i].to === rows[days[0]].to);
+        if (!days.length || same) {
+          const r = days.length ? rows[days[0]] : { from: f.timeFrom || '', to: f.timeTo || '' };
+          f.timeFrom = r.from; f.timeTo = r.to; f.dayTimes = null;
+        } else {
+          f.timeFrom = ''; f.timeTo = '';
+          f.dayTimes = {};
+          for (const i of days) f.dayTimes[String(i)] = { from: rows[i].from, to: rows[i].to };
+        }
+        if (single) { f.when = 'onlyDay'; f.day = f.dateFrom; f.dateFrom = ''; f.dateTo = ''; f.weekdays = null; }
       } else {
-        f.dateFrom = ''; f.dateTo = ''; f.timeFrom = ''; f.timeTo = ''; f.weekdays = null;
+        f.dateFrom = ''; f.dateTo = ''; f.timeFrom = ''; f.timeTo = ''; f.weekdays = null; f.dayTimes = null;
       }
+      if (f.where === 'pick') f.addressContains = '';
       return f;
     }
 
@@ -393,6 +538,8 @@
       normalizeForm, formFromTarget, filterToTags, cleanTag, tagsToFilter, humanFilter,
       buildTarget, describeTarget, describeDryRunItem, saveConfig, loadConfig, applyBookedUpdate, human, stripCampus, KEY,
       INQUIRY_PURPOSES, shouldShowThanks, bookedHeadline, specialityPurpose, weekdaysText,
+      timeText, dayRows, dayTimesText, addressInText, upgradeForm, pickFromTags, TIME_CHIPS, timeChipOf,
+      doctorInText, cleanDoctors,
     };
   }
 

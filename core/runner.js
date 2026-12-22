@@ -19,6 +19,18 @@
     return cand.resourceId + ':' + cand.complexResourceId + ':' + cand.slot.startTime;
   }
 
+  // Запись к врачу без направления охотник не делает сам: перед ней ЕМИАС
+  // задаёт вопросы о самочувствии, и отвечать на них должен человек. В режиме
+  // mode: 'notify' охотник только сообщает о свободном окошке. Когда человек
+  // запишется, цель станет переносом этой записи (adoptExisting), а перенос
+  // вопросов не задаёт, и дальше охотник работает как обычно.
+  // Режим из настроек тут не важен: цель из тестовой сборки 0.1.9 с
+  // mode: 'auto' тоже только сообщает.
+  const notifyOnly = (t) => t.scenario === 'bookSpeciality';
+  // Об одном и том же окошке не сообщаем повторно. О другом сообщаем, если
+  // оно раньше прежнего или с прошлого сообщения прошло 10 минут.
+  const NOTIFY_REPEAT_MS = 10 * 60 * 1000;
+
   // Срок жизни метки «не тот же слот» после verifyFailed. Если слот всё это
   // время остаётся единственным кандидатом, цель не должна зависать на нём
   // бессрочно — по истечении срока попытка на том же слоте снова разрешена.
@@ -71,6 +83,9 @@
       // Итог последней проверки по каждой цели («окошек пока нет» и т. п.):
       // его показывает панель, а в журнал он пишется, только когда меняется.
       lastResult: {},
+      // Режим «только сообщу» (запись без направления): о каком окошке уже
+      // сообщили, чтобы не пищать на каждой проверке об одном и том же.
+      notified: {},
     };
 
     const log = (msg) => emit('log', { at: now(), msg });
@@ -84,6 +99,7 @@
       state.pending = {};
       state.verifyFailedKey = {};
       state.lastResult = {};
+      state.notified = {};
       for (const t of state.list) state.byId[t.id] = { state: 'idle', note: '' };
       // Смена целей обнуляет подтверждение холостого прогона — иначе можно
       // было бы подтвердить одни цели, а незаметно подставить другие.
@@ -179,6 +195,8 @@
         : (addr, s) => addr.toLowerCase().includes(String(s).toLowerCase());
       if (best && t.addressContains && !addrOk(best.address, t.addressContains)) {
         w.push(`Адрес «${best.address}» не подошёл под фильтр «${t.addressContains}»`);
+      } else if (best && Array.isArray(t.addressIn) && filters && filters.addressInList && !filters.addressInList(best.address, t.addressIn)) {
+        w.push(`Адрес «${best.address}» не из отмеченных в списке`);
       }
       if (best && t.current && !t.anyTime && !t.near && new Date(best.slot.startTime) > new Date(t.current)) {
         w.push('Найденное окошко позже текущей записи');
@@ -238,7 +256,7 @@
           }
         }
         const best = r.candidates[0] || null;
-        if (best && targets.precheck) {
+        if (best && targets.precheck && !notifyOnly(t)) {
           let pc = null;
           try { pc = await targets.precheck(t, best); } catch (e) { pc = null; }
           if (pc && pc.blocked) {
@@ -248,7 +266,8 @@
         }
         items.push({
           targetId: t.id, title: t.title,
-          would: best ? { ...best.slot, address: best.address } : null,
+          ...(notifyOnly(t) ? { notify: true } : {}),
+          would: best ? { ...best.slot, address: best.address, ...(notifyOnly(t) && best.name ? { name: best.name } : {}) } : null,
           waiting: !best,
           paused: !best && !!r.paused,
           warnings: [...(r.addressWarnings || []), ...buildWarnings(t, best, r, appts)],
@@ -306,6 +325,7 @@
       state.pending = {};
       state.verifyFailedKey = {};
       state.lastResult = {};
+      state.notified = {};
       for (const t of state.list) state.byId[t.id] = { state: 'idle', note: '' };
       state.confirmed = gateFingerprint(state.list);
       state.lastReport = null;
@@ -568,6 +588,19 @@
               }
               // Либо срок истёк, либо появился другой кандидат — метка не актуальна.
               delete state.verifyFailedKey[t.id];
+            }
+
+            if (notifyOnly(t)) {
+              const last = state.notified[t.id];
+              const start = Date.parse(cand.slot.startTime);
+              const when = cand.slot.startTime.slice(0, 16).replace('T', ' ');
+              state.lastResult[t.id] = `свободно ${when}, запишитесь на сайте сами`;
+              if (!last || (last.key !== key && (start < last.start || now() - last.at >= NOTIFY_REPEAT_MS))) {
+                state.notified[t.id] = { key, start, at: now() };
+                log(`${t.title}: свободно ${when}${cand.address ? ', ' + cand.address : ''}. Запишитесь на сайте сами`);
+                emit('slotFound', { targetId: t.id, title: t.title, slot: cand.slot, address: cand.address, name: cand.name || null });
+              }
+              continue;
             }
 
             if (t.mode === 'confirm') {

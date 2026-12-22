@@ -195,6 +195,25 @@
       return api.post('v5/saOrchestrator/getDoctorsInfo', { appointmentId: t.source.appointmentId, purposeReceptionForm: 'personal' });
     }
 
+    // Врач из ответа ЕМИАС: ФИО бывает в name («Иванова И.И.») или только
+    // в mainDoctor. Сравниваем без регистра, «ё» и пробелов вокруг точек.
+    const doctorName = (r) => String((r && r.name) || [r && r.mainDoctor && r.mainDoctor.lastName, r && r.mainDoctor && r.mainDoctor.firstName, r && r.mainDoctor && r.mainDoctor.secondName].filter(Boolean).join(' ')).replace(/\s+/g, ' ').trim();
+    const normName = (n) => String(n || '').toLowerCase().replace(/ё/g, 'е').replace(/\s*\.\s*/g, '.').replace(/\s+/g, ' ').trim();
+    // Врачи, отмеченные в мастере (doctorIn): сначала по номеру врача в
+    // ЕМИАС, по ФИО на случай, если номер сменился.
+    function doctorPicked(r, list) {
+      const n = normName(doctorName(r));
+      return list.some((x) => x && ((x.id != null && String(x.id) === String(r.id)) || (x.name && n && normName(x.name) === n)));
+    }
+
+    // Фильтр адреса: «содержит» (addressContains) и точный список адресов,
+    // отмеченных в мастере (addressIn). Старые тесты передают filters без
+    // targetAddressOk: тогда только «содержит», как раньше.
+    const addressFiltered = (t) => !!(t.addressContains || Array.isArray(t.addressIn));
+    const addressOk = (t, address) => (filters.targetAddressOk
+      ? filters.targetAddressOk(t, address)
+      : !t.addressContains || filters.addressMatches(address, t.addressContains));
+
     async function search(t, ctx) {
       if (!SUPPORTED_SCENARIOS.has(t.scenario)) {
         return { candidates: [], rejected: [], notes: [UNSUPPORTED_MESSAGE], action: null };
@@ -267,6 +286,13 @@
           return { candidates: [], rejected: [], notes: [`Врача «${t.doctorContains}» сейчас нет среди свободных, жду, когда у него появятся окошки`], action: null };
         }
       }
+      // Врачи, отмеченные галочками в мастере.
+      if (Array.isArray(t.doctorIn)) {
+        resources = resources.filter((r) => doctorPicked(r, t.doctorIn));
+        if (!resources.length) {
+          return { candidates: [], rejected: [], notes: ['Отмеченных врачей сейчас нет среди свободных, жду, когда у них появятся окошки'], action: null };
+        }
+      }
 
       const candidates = [];
       let rejected = [];
@@ -296,7 +322,7 @@
           // запрос к ЕМИАС на каждой проверке ни к чему. Адрес из расписания
           // ниже всё равно сверяется ещё раз.
           const listAddress = (cr.room && cr.room.defaultAddress) || '';
-          const listMismatch = !!(t.addressContains && listAddress && !filters.addressMatches(listAddress, t.addressContains));
+          const listMismatch = !!(addressFiltered(t) && listAddress && !addressOk(t, listAddress));
           if (listMismatch && !verify) { addressMismatch++; skippedAddresses.add(listAddress); continue; }
           const body = { availableResourceId: r.id, complexResourceId: cr.id, period: p };
           if (isShift(t)) body.appointmentId = t.source.appointmentId;
@@ -320,7 +346,7 @@
           if (!address) { addressUnknown++; continue; }
           // Фильтр адреса с несколькими ключами («+знамя труда -шишкин», см.
           // filters.addressMatches) — на месте прежнего одиночного includes().
-          if (t.addressContains && !filters.addressMatches(address, t.addressContains)) { addressMismatch++; skippedAddresses.add(address); continue; }
+          if (addressFiltered(t) && !addressOk(t, address)) { addressMismatch++; skippedAddresses.add(address); continue; }
           if (listMismatch) {
             addressWarnings.push(`Адрес кабинета в списке врачей («${listAddress}») не совпал с адресом в расписании («${address}»). Этот кабинет при поиске мог бы отсеяться по ошибке, сообщите разработчику`);
           }
@@ -525,7 +551,105 @@
       return { ok: true, verified: true, message: 'Готово', newAppointment: verify.found, action: null };
     }
 
-    return { search, act, precheck };
+    // Адреса для мастера («Где» → «выбрать из списка»): где ЕМИАС принимает
+    // по этой цели. Берём адрес кабинета из того же списка кабинетов, что и
+    // при поиске (cr.room.defaultAddress): с ним потом и сравнивается адрес
+    // окошка. Если у кабинета адреса в списке нет, один раз смотрим его
+    // расписание, как сделала бы обычная проверка. Подпись: название
+    // поликлиники из ближайшего узла выше (lpuShortName/lpuName).
+    async function addresses(t, now) {
+      if (!SUPPORTED_SCENARIOS.has(t.scenario)) throw new Error(UNSUPPORTED_MESSAGE);
+      if (now < api.backoffUntil()) throw new Error('ЕМИАС попросил паузу. Попробуйте через минуту.');
+      const p = period(t, now);
+      const res = await listResources(t, p);
+      if (!res.ok) throw new Error(res.explained ? res.explained.message : 'ЕМИАС не отдал список кабинетов');
+      const found = new Map();
+      const add = (address, name) => {
+        const a = String(address || '').replace(/\s+/g, ' ').trim();
+        if (!a) return;
+        const key = a.toLowerCase().replace(/ё/g, 'е');
+        const prev = found.get(key);
+        if (!prev) found.set(key, { address: a, name: name || '' });
+        else if (!prev.name && name) prev.name = name;
+      };
+      const noAddress = [];
+      const seen = new Set();
+      (function walk(node, name, notAvail) {
+        if (Array.isArray(node)) { node.forEach((n) => walk(n, name, notAvail)); return; }
+        if (!node || typeof node !== 'object') return;
+        const title = node.lpuShortName || node.lpuName || name || '';
+        const selfNotAvail = notAvail || node.notAvailable === true || node.available === false;
+        if (!selfNotAvail && node.id && Array.isArray(node.complexResource) && 'arType' in node && !seen.has(node.id)) {
+          seen.add(node.id);
+          for (const cr of node.complexResource) {
+            const room = cr && cr.room && cr.room.defaultAddress;
+            if (room) add(room, title); else if (cr && cr.id != null) noAddress.push({ r: node, cr, name: title });
+          }
+        }
+        for (const [k, v] of Object.entries(node)) {
+          if (v && typeof v === 'object' && k !== 'complexResource') walk(v, title, selfNotAvail || /notAvailable/i.test(k));
+        }
+      })(res.json && res.json.payload, '', false);
+      let partial = false;
+      for (const { r, cr, name } of noAddress) {
+        if (now < api.backoffUntil()) { partial = true; break; }
+        const body = { availableResourceId: r.id, complexResourceId: cr.id, period: p };
+        if (isShift(t)) body.appointmentId = t.source.appointmentId;
+        if (isShift(t) && t.source.referralId) body.referralId = t.source.referralId;
+        if (isReferralBooking(t)) {
+          body.referralId = t.source.referralId;
+          if (t.purpose && t.purpose.inquiryPurposeId) body.inquiryPurposeId = t.purpose.inquiryPurposeId;
+        }
+        const s = await api.post('v4/saOrchestrator/getAvailableResourceScheduleInfo', body);
+        if (s.ok) add(scheduleAddress(s.json && s.json.payload, cr.id), name);
+      }
+      const items = [...found.values()].sort((x, y) => (x.name || '').localeCompare(y.name || '', 'ru') || x.address.localeCompare(y.address, 'ru'));
+      return { items, partial };
+    }
+
+    // Врачи для «врач» → «выбрать из списка…» в мастере: все, кого ЕМИАС
+    // показал по этому направлению или специальности, и те, к кому сейчас
+    // записаться нельзя (ветки notAvailable…). Их тоже можно отметить:
+    // охотник подождёт, пока у них появятся окошки. Расписание не
+    // запрашиваем, хватает одного запроса списка.
+    async function doctors(t, now) {
+      if (!SUPPORTED_SCENARIOS.has(t.scenario)) throw new Error(UNSUPPORTED_MESSAGE);
+      if (now < api.backoffUntil()) throw new Error('ЕМИАС попросил паузу. Попробуйте через минуту.');
+      const res = await listResources(t, period(t, now));
+      if (!res.ok) throw new Error(res.explained ? res.explained.message : 'ЕМИАС не отдал список врачей');
+      const spec = t.scenario === 'bookSpeciality';
+      const found = new Map();
+      (function walk(node, place, notAvail) {
+        if (Array.isArray(node)) { node.forEach((n) => walk(n, place, notAvail)); return; }
+        if (!node || typeof node !== 'object') return;
+        const here = node.lpuShortName || node.lpuName || place || '';
+        const selfNotAvail = notAvail || node.notAvailable === true || node.available === false;
+        const name = doctorName(node);
+        const looksLikeDoctor = node.id != null && name && ('arType' in node || node.mainDoctor || Array.isArray(node.complexResource));
+        // Без направления не показываем тех, кого поиск всё равно пропустит:
+        // онлайн-приём и запись только по направлению.
+        if (looksLikeDoctor && !(spec && (node.isTmk === true || node.availableByReferral === true))) {
+          const crs = Array.isArray(node.complexResource) ? node.complexResource : [];
+          const cr = crs.find((c) => c && c.room && c.room.defaultAddress);
+          const address = cr ? String(cr.room.defaultAddress).replace(/\s+/g, ' ').trim() : '';
+          const open = !selfNotAvail && crs.length > 0;
+          const key = String(node.id);
+          const prev = found.get(key);
+          if (!prev) found.set(key, { id: key, name, address, place: here, open });
+          else {
+            if (open) prev.open = true;
+            if (!prev.address && address) prev.address = address;
+          }
+        }
+        for (const [k, v] of Object.entries(node)) {
+          if (v && typeof v === 'object' && k !== 'complexResource' && k !== 'mainDoctor') walk(v, here, selfNotAvail || /notAvailable/i.test(k));
+        }
+      })(res.json && res.json.payload, '', false);
+      const items = [...found.values()].sort((x, y) => x.name.localeCompare(y.name, 'ru') || (x.address || '').localeCompare(y.address || '', 'ru'));
+      return { items };
+    }
+
+    return { search, act, precheck, addresses, doctors };
   }
 
   const api = { createTargets };

@@ -65,6 +65,23 @@
     return f.any.some((kw) => a.includes(kw));
   }
 
+  // Адреса, отмеченные в мастере галочками из списка ЕМИАС (t.addressIn).
+  // Сравниваем целиком, а не подстрокой: под «ул. Ленина, д. 1» не должен
+  // подойти «ул. Ленина, д. 15». Регистр, «ё» и лишние пробелы не важны.
+  const normAddress = (a) => String(a || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/ё/g, 'е');
+  function addressInList(address, list) {
+    if (!Array.isArray(list)) return true;
+    const a = normAddress(address);
+    return !!a && list.some((x) => normAddress(x) === a);
+  }
+  // Есть ли у цели фильтр адреса и подходит ли под него адрес.
+  const hasAddressFilter = (t) => !!(t && (t.addressContains || Array.isArray(t.addressIn)));
+  function targetAddressOk(t, address) {
+    if (!t) return true;
+    if (t.addressContains && !addressMatches(address, t.addressContains)) return false;
+    return addressInList(address, t.addressIn);
+  }
+
   function createFilters(util) {
     const { toMs, slotHHMM, distTo, campus } = util;
 
@@ -129,6 +146,23 @@
     }
     const weekdayOk = (t, day) => !hasWeekdays(t) || t.weekdays.map(Number).includes(weekdayOf(day));
 
+    // Время, в которое удобно в этот день. У каждого дня недели может быть
+    // своё (t.dayTimes: { '0': { from, to }, ... }), иначе общее timeFrom/timeTo.
+    // «С 18:00 до 09:00» (с позже до) — до и после работы: подходит время
+    // после «с» ИЛИ до «до». Возвращает причину отказа или null.
+    function timeWindow(t, day) {
+      const own = t.dayTimes && t.dayTimes[String(weekdayOf(day))];
+      if (own) return { from: own.from || null, to: own.to || null };
+      return { from: t.timeFrom || null, to: t.timeTo || null };
+    }
+    function timeRejectReason(t, day, hhmm) {
+      const { from, to } = timeWindow(t, day);
+      if (from && to && from > to) return hhmm < from && hhmm > to ? 'не в выбранное время' : null;
+      if (from && hhmm < from) return 'раньше выбранного времени';
+      if (to && hhmm > to) return 'позже выбранного времени';
+      return null;
+    }
+
     function currentInWindow(t, appointments) {
       if (!t.current) return false;
       const day = String(t.current).slice(0, 10);
@@ -136,17 +170,11 @@
       if (t.dateFrom && day < t.dateFrom) return false;
       if (t.dateTo && day > t.dateTo) return false;
       if (!weekdayOk(t, day)) return false;
-      const hhmm = slotHHMM(t.current);
-      if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) {
-        if (hhmm < t.timeFrom && hhmm > t.timeTo) return false;
-      } else {
-        if (t.timeFrom && hhmm < t.timeFrom) return false;
-        if (t.timeTo && hhmm > t.timeTo) return false;
-      }
-      if (t.addressContains) {
+      if (timeRejectReason(t, day, slotHHMM(t.current))) return false;
+      if (hasAddressFilter(t)) {
         const selfId = t.selfId != null ? t.selfId : (t.source && t.source.appointmentId);
         const self = (appointments || []).find((a) => String(a.id) === String(selfId));
-        if (!self || !addressMatches(self.lpuAddress, t.addressContains)) return false;
+        if (!self || !targetAddressOk(t, self.lpuAddress)) return false;
       }
       return true;
     }
@@ -200,15 +228,8 @@
         if (t.dateFrom && day < t.dateFrom) { reject(slot, 'раньше выбранной даты'); continue; }
         if (t.dateTo && day > t.dateTo) { reject(slot, 'позже выбранной даты'); continue; }
         if (!weekdayOk(t, day)) { reject(slot, 'не тот день недели'); continue; }
-        // «С 18:00 до 09:00» (с позже до) — до и после работы: подходит время
-        // после «с» ИЛИ до «до». Иначе — обычное окно с … до ….
-        const hhmm = slotHHMM(slot.startTime);
-        if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) {
-          if (hhmm < t.timeFrom && hhmm > t.timeTo) { reject(slot, 'не в выбранное время'); continue; }
-        } else {
-          if (t.timeFrom && hhmm < t.timeFrom) { reject(slot, 'раньше выбранного времени'); continue; }
-          if (t.timeTo && hhmm > t.timeTo) { reject(slot, 'позже выбранного времени'); continue; }
-        }
+        const timeWhy = timeRejectReason(t, day, slotHHMM(slot.startTime));
+        if (timeWhy) { reject(slot, timeWhy); continue; }
         if (cur != null && s === cur) { reject(slot, 'это и есть текущая запись'); continue; }
         if (t.near) {
           if (curDist != null && distTo(t.near, s, toMs(slot.endTime)) >= curDist) { reject(slot, 'не ближе к нужной записи'); continue; }
@@ -227,10 +248,10 @@
     // parseAddressFilter/addressMatches отдаем и здесь: коллеги берут соседей
     // через фабрики (createTargets({ filters })), и targets.search() зовёт
     // именно filters.addressMatches.
-    return { pickSlots, travelOk, slotComparator, addressMatches, effectiveTarget };
+    return { pickSlots, travelOk, slotComparator, addressMatches, addressInList, targetAddressOk, hasAddressFilter, effectiveTarget };
   }
 
-  const api = { createFilters, parseAddressFilter, addressMatches };
+  const api = { createFilters, parseAddressFilter, addressMatches, addressInList, targetAddressOk, hasAddressFilter };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else { root.EmiasCore = root.EmiasCore || {}; Object.assign(root.EmiasCore, api); }
 })(typeof globalThis !== 'undefined' ? globalThis : this);

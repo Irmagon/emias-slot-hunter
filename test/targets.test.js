@@ -669,3 +669,38 @@ test('перенос с датами «с … по …» в будущем: у �
   assert.equal(r.candidates.length, 0, 'окошки 24.09 раньше выбранной даты 25.09');
   assert.ok(r.rejected.some((x) => /раньше выбранной даты/.test(x.reason || '')), 'причина отсева понятна');
 });
+
+// 0.1.10: «Где» → «выбрать из списка». Адрес кабинета из списка, если он
+// там есть; если нет, один раз из расписания. Название поликлиники из узла выше.
+test('addresses: адреса кабинетов из списка и, где их нет, из расписания', async () => {
+  const doctors = { payload: { doctorsInfo: [
+    { lpuId: 1, lpuShortName: 'Поликлиника № 1', availableResources: [
+      { id: 21, name: 'Каб. 1', arType: 30, complexResource: [{ id: 31, room: { defaultAddress: 'пос. Остафьево, д. 3' } }] },
+      { id: 22, name: 'Каб. 2', arType: 30, complexResource: [{ id: 32, room: { defaultAddress: 'пос.  Остафьево, д. 3' } }] },
+      { id: 23, name: 'Каб. закрыт', arType: 30, notAvailable: true, complexResource: [{ id: 33, room: { defaultAddress: 'Шишкин лес, д. 30' } }] },
+    ] },
+    { lpuId: 2, lpuShortName: 'Поликлиника № 7', availableResources: [
+      { id: 200000001, name: 'Кабинет_1', arType: 30, complexResource: [{ id: 300000001 }] },
+    ] },
+  ] } };
+  const api = fakeApi([['getDoctorsInfoForLI', { ok: true, json: doctors }], ['getAvailableResourceScheduleInfo', { ok: true, json: schedule }]]);
+  const t = createTargets({ api, filters, util });
+  const r = await t.addresses(labTarget, NOW);
+  assert.deepEqual(r.items, [
+    { address: 'пос. Остафьево, д. 3', name: 'Поликлиника № 1' },
+    { address: 'улица Тестовая, д. 2', name: 'Поликлиника № 7' },
+  ]);
+  assert.equal(r.partial, false);
+  assert.equal(api.calls.filter((c) => c.path.includes('Schedule')).length, 1, 'расписание только у кабинета без адреса');
+});
+
+test('addresses: поиск с адресами из списка берёт только отмеченные, и целиком', async () => {
+  const api = fakeApi([['getDoctorsInfoForLI', { ok: true, json: doctorsLi }], ['getAvailableResourceScheduleInfo', { ok: true, json: schedule }]]);
+  const t = createTargets({ api, filters, util });
+  const ok = await t.search({ ...labTarget, addressIn: ['Улица Тестовая, д. 2'] }, { now: NOW, appointments: [] });
+  assert.equal(ok.candidates.length, 2);
+  const api2 = fakeApi([['getDoctorsInfoForLI', { ok: true, json: doctorsLi }], ['getAvailableResourceScheduleInfo', { ok: true, json: schedule }]]);
+  const none = await createTargets({ api: api2, filters, util }).search({ ...labTarget, addressIn: ['улица Тестовая, д. 22'] }, { now: NOW, appointments: [] });
+  assert.equal(none.candidates.length, 0);
+  assert.match(none.info.join(' '), /по другому адресу/);
+});

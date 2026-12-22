@@ -465,28 +465,23 @@ test('интерфейс: вопрос «записать?» — заголов�
   assert.ok(![...ui.timers.values()].some((x) => x.ms === 1000 && x.fn.toString().includes('Нужен ответ')), 'мигание остановлено');
 });
 
-// Запись к врачу без направления решили пока не брать: ЕМИАС часто просит
-// анкету о симптомах, а заполнять её заранее охотник не будет. Блок скрыт и
-// в тестовых сборках, разработчик включает его вручную ключом в хранилище.
-for (const manual of [false, true]) {
-  test(`интерфейс: запись без направления ${manual ? 'включается только вручную' : 'скрыта, и в тестовой сборке тоже'}`, async () => {
-    const env = await environment({ mode: 'auto', scenario: 'bookLab' });
-    if (manual) env.storage.setItem('emiasSlotHunter:experiment:speciality', '1');
-    const ui = await mountUi(env, { version: '0.1.9-test.4' });
-    let asked = 0;
-    ui.core.discover = async () => [];
-    ui.core.specialities = async () => { asked += 1; return [{ id: 'spec:2001', scenario: 'bookSpeciality', title: 'Терапевт' }]; };
-    ui.root.querySelector('.esh-badge').click();
-    ui.button('Изменить условия').click();
-    for (let i = 0; i < 10; i++) await new Promise(setImmediate);
-    const text = ui.root.textContent;
-    assert.match(text, /Шаг 1 из 3/);
-    if (manual) {
-      assert.match(text, /Записаться к врачу без направления/);
-      assert.equal(asked, 1);
-    } else {
-      assert.doesNotMatch(text, /без направления/);
-      assert.equal(asked, 0, 'список специальностей в ЕМИАС даже не запрашиваем');
-    }
-  });
-}
+// Запись к врачу без направления (0.1.10): охотник только сообщает о
+// свободном окошке, записывается человек сам (ЕМИАС спрашивает о самочувствии).
+// Блок виден сразу, предупреждение стоит над выбором врача.
+test('интерфейс: запись без направления видна сразу, с предупреждением про анкету и обходным путём', async () => {
+  const env = await environment({ mode: 'auto', scenario: 'bookLab' });
+  const ui = await mountUi(env, { version: '0.1.10' });
+  let asked = 0;
+  ui.core.discover = async () => [];
+  ui.core.specialities = async () => { asked += 1; return [{ id: 'spec:2001', scenario: 'bookSpeciality', title: 'Терапевт' }]; };
+  ui.root.querySelector('.esh-badge').click();
+  ui.button('Изменить условия').click();
+  for (let i = 0; i < 10; i++) await new Promise(setImmediate);
+  const text = ui.root.textContent;
+  assert.match(text, /Шаг 1 из 3/);
+  assert.match(text, /Записаться к врачу без направления/);
+  assert.match(text, /не записывает сам/);
+  assert.match(text, /спрашивает о самочувствии/);
+  assert.match(text, /запишитесь сами на любое свободное время/);
+  assert.equal(asked, 1);
+});

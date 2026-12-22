@@ -247,3 +247,44 @@ test('дни недели: все семь или пусто — огранич�
     assert.equal(r.ok.length, 1);
   }
 });
+
+// 0.1.10: часы по дням. Пн до 11:00, ср после 18:00, чт в любое время.
+// 2026-09-28 — понедельник, 30 — среда, 1 октября — четверг.
+test('часы по дням: у каждого дня своё время', () => {
+  const t = { ...base, current: '2026-10-09T10:00:00+03:00', weekdays: [0, 2, 3],
+    dayTimes: { 0: { from: '', to: '11:00' }, 2: { from: '18:00', to: '' }, 3: { from: '', to: '' } } };
+  const r = pick([
+    slot('2026-09-28T10:00:00+03:00'), slot('2026-09-28T12:00:00+03:00'),
+    slot('2026-09-30T10:00:00+03:00'), slot('2026-09-30T18:30:00+03:00'),
+    slot('2026-10-01T15:00:00+03:00'),
+  ], t);
+  assert.deepEqual(r.ok.map((s) => s.startTime.slice(0, 16)).sort(), ['2026-09-28T10:00', '2026-09-30T18:30', '2026-10-01T15:00']);
+  assert.deepEqual(r.rejected.map((x) => x.reason).sort(), ['позже выбранного времени', 'раньше выбранного времени']);
+});
+
+test('часы по дням: «с 18:00 до 9:00» у дня значит до 9 или после 18', () => {
+  const t = { ...base, current: '2026-10-09T10:00:00+03:00', dayTimes: { 0: { from: '18:00', to: '09:00' } } };
+  const r = pick([slot('2026-09-28T08:30:00+03:00'), slot('2026-09-28T12:00:00+03:00'), slot('2026-09-28T19:00:00+03:00')], t);
+  assert.deepEqual(r.ok.map((s) => s.startTime.slice(11, 16)), ['08:30', '19:00']);
+});
+
+test('часы по дням: текущая запись в своё время дня считается попавшей в окно', () => {
+  const t = { ...base, anyTime: true, keepImproving: true, current: '2026-09-28T10:00:00+03:00', dateFrom: '2026-09-28', dateTo: '2026-10-02',
+    dayTimes: { 0: { from: '', to: '11:00' }, 2: { from: '18:00', to: '' } }, weekdays: [0, 2] };
+  assert.equal(f.effectiveTarget(t, []).anyTime, false, 'запись в пн в 10:00 уже подходит, ищем только раньше неё');
+  const later = { ...t, current: '2026-09-30T10:00:00+03:00' };
+  assert.equal(f.effectiveTarget(later, []).anyTime, true, 'среда в 10:00 не подходит: ищем в выбранные дни и время');
+});
+
+test('адреса из списка: сравниваются целиком, без регистра, «ё» и лишних пробелов', () => {
+  const { addressInList, targetAddressOk } = require('../core/filters.js');
+  const list = ['ул. Ленина, д. 1', 'пос. Остафьево, ул. Центральная, д. 3'];
+  assert.equal(addressInList('ул. Ленина, д. 1', list), true);
+  assert.equal(addressInList('УЛ.  ЛЕНИНА,  Д. 1', list), true);
+  assert.equal(addressInList('ул. Ленина, д. 15', list), false, 'не подстрокой');
+  assert.equal(addressInList('пос. Остафьево, ул. Центральная, д. 3', list), true);
+  assert.equal(addressInList('', list), false);
+  assert.equal(addressInList('что угодно', undefined), true, 'без списка подходит всё');
+  assert.equal(targetAddressOk({ addressIn: [] }, 'ул. Ленина, д. 1'), false, 'пустой список: ничего не подходит');
+  assert.equal(targetAddressOk({ addressContains: '+"Ленина"', addressIn: list }, 'ул. Ленина, д. 1'), true);
+});

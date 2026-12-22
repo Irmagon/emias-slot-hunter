@@ -335,6 +335,10 @@
     return {
       init,
       discover: () => discover.list(),
+      // Адреса для «Где» → «выбрать из списка» (см. targets.addresses).
+      addresses: (target) => targets.addresses(target, now()),
+      // Врачи для «врач» → «выбрать из списка» (см. targets.doctors).
+      doctors: (target) => targets.doctors(target, now()),
       // Запись к врачу без направления: список специальностей и цели визита.
       specialities: () => discover.specialities(),
       specialityPurposes: (option) => discover.purposes(option),

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ЕМИАС: охотник за слотами
 // @namespace    https://github.com/polinalamponi/emias-slot-hunter
-// @version      0.1.9
+// @version      0.1.10
 // @description  Следит за расписанием ЕМИАС и ловит освободившиеся слоты: записывает по направлению и переносит записи на более раннее время
 // @author       polinalamponi
 // @homepageURL  https://github.com/polinalamponi/emias-slot-hunter
@@ -22,7 +22,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = '0.1.9';
+  const VERSION = '0.1.10';
   const TZ = 'Europe/Moscow';
 
   function createUtil() {
@@ -184,6 +184,23 @@
     return f.any.some((kw) => a.includes(kw));
   }
 
+  // Адреса, отмеченные в мастере галочками из списка ЕМИАС (t.addressIn).
+  // Сравниваем целиком, а не подстрокой: под «ул. Ленина, д. 1» не должен
+  // подойти «ул. Ленина, д. 15». Регистр, «ё» и лишние пробелы не важны.
+  const normAddress = (a) => String(a || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/ё/g, 'е');
+  function addressInList(address, list) {
+    if (!Array.isArray(list)) return true;
+    const a = normAddress(address);
+    return !!a && list.some((x) => normAddress(x) === a);
+  }
+  // Есть ли у цели фильтр адреса и подходит ли под него адрес.
+  const hasAddressFilter = (t) => !!(t && (t.addressContains || Array.isArray(t.addressIn)));
+  function targetAddressOk(t, address) {
+    if (!t) return true;
+    if (t.addressContains && !addressMatches(address, t.addressContains)) return false;
+    return addressInList(address, t.addressIn);
+  }
+
   function createFilters(util) {
     const { toMs, slotHHMM, distTo, campus } = util;
 
@@ -248,6 +265,23 @@
     }
     const weekdayOk = (t, day) => !hasWeekdays(t) || t.weekdays.map(Number).includes(weekdayOf(day));
 
+    // Время, в которое удобно в этот день. У каждого дня недели может быть
+    // своё (t.dayTimes: { '0': { from, to }, ... }), иначе общее timeFrom/timeTo.
+    // «С 18:00 до 09:00» (с позже до) — до и после работы: подходит время
+    // после «с» ИЛИ до «до». Возвращает причину отказа или null.
+    function timeWindow(t, day) {
+      const own = t.dayTimes && t.dayTimes[String(weekdayOf(day))];
+      if (own) return { from: own.from || null, to: own.to || null };
+      return { from: t.timeFrom || null, to: t.timeTo || null };
+    }
+    function timeRejectReason(t, day, hhmm) {
+      const { from, to } = timeWindow(t, day);
+      if (from && to && from > to) return hhmm < from && hhmm > to ? 'не в выбранное время' : null;
+      if (from && hhmm < from) return 'раньше выбранного времени';
+      if (to && hhmm > to) return 'позже выбранного времени';
+      return null;
+    }
+
     function currentInWindow(t, appointments) {
       if (!t.current) return false;
       const day = String(t.current).slice(0, 10);
@@ -255,17 +289,11 @@
       if (t.dateFrom && day < t.dateFrom) return false;
       if (t.dateTo && day > t.dateTo) return false;
       if (!weekdayOk(t, day)) return false;
-      const hhmm = slotHHMM(t.current);
-      if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) {
-        if (hhmm < t.timeFrom && hhmm > t.timeTo) return false;
-      } else {
-        if (t.timeFrom && hhmm < t.timeFrom) return false;
-        if (t.timeTo && hhmm > t.timeTo) return false;
-      }
-      if (t.addressContains) {
+      if (timeRejectReason(t, day, slotHHMM(t.current))) return false;
+      if (hasAddressFilter(t)) {
         const selfId = t.selfId != null ? t.selfId : (t.source && t.source.appointmentId);
         const self = (appointments || []).find((a) => String(a.id) === String(selfId));
-        if (!self || !addressMatches(self.lpuAddress, t.addressContains)) return false;
+        if (!self || !targetAddressOk(t, self.lpuAddress)) return false;
       }
       return true;
     }
@@ -319,15 +347,8 @@
         if (t.dateFrom && day < t.dateFrom) { reject(slot, 'раньше выбранной даты'); continue; }
         if (t.dateTo && day > t.dateTo) { reject(slot, 'позже выбранной даты'); continue; }
         if (!weekdayOk(t, day)) { reject(slot, 'не тот день недели'); continue; }
-        // «С 18:00 до 09:00» (с позже до) — до и после работы: подходит время
-        // после «с» ИЛИ до «до». Иначе — обычное окно с … до ….
-        const hhmm = slotHHMM(slot.startTime);
-        if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) {
-          if (hhmm < t.timeFrom && hhmm > t.timeTo) { reject(slot, 'не в выбранное время'); continue; }
-        } else {
-          if (t.timeFrom && hhmm < t.timeFrom) { reject(slot, 'раньше выбранного времени'); continue; }
-          if (t.timeTo && hhmm > t.timeTo) { reject(slot, 'позже выбранного времени'); continue; }
-        }
+        const timeWhy = timeRejectReason(t, day, slotHHMM(slot.startTime));
+        if (timeWhy) { reject(slot, timeWhy); continue; }
         if (cur != null && s === cur) { reject(slot, 'это и есть текущая запись'); continue; }
         if (t.near) {
           if (curDist != null && distTo(t.near, s, toMs(slot.endTime)) >= curDist) { reject(slot, 'не ближе к нужной записи'); continue; }
@@ -346,10 +367,10 @@
     // parseAddressFilter/addressMatches отдаем и здесь: коллеги берут соседей
     // через фабрики (createTargets({ filters })), и targets.search() зовёт
     // именно filters.addressMatches.
-    return { pickSlots, travelOk, slotComparator, addressMatches, effectiveTarget };
+    return { pickSlots, travelOk, slotComparator, addressMatches, addressInList, targetAddressOk, hasAddressFilter, effectiveTarget };
   }
 
-  const api = { createFilters, parseAddressFilter, addressMatches };
+  const api = { createFilters, parseAddressFilter, addressMatches, addressInList, targetAddressOk, hasAddressFilter };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else { root.EmiasCore = root.EmiasCore || {}; Object.assign(root.EmiasCore, api); }
 })(typeof globalThis !== 'undefined' ? globalThis : this);
@@ -952,6 +973,25 @@
       return api.post('v5/saOrchestrator/getDoctorsInfo', { appointmentId: t.source.appointmentId, purposeReceptionForm: 'personal' });
     }
 
+    // Врач из ответа ЕМИАС: ФИО бывает в name («Иванова И.И.») или только
+    // в mainDoctor. Сравниваем без регистра, «ё» и пробелов вокруг точек.
+    const doctorName = (r) => String((r && r.name) || [r && r.mainDoctor && r.mainDoctor.lastName, r && r.mainDoctor && r.mainDoctor.firstName, r && r.mainDoctor && r.mainDoctor.secondName].filter(Boolean).join(' ')).replace(/\s+/g, ' ').trim();
+    const normName = (n) => String(n || '').toLowerCase().replace(/ё/g, 'е').replace(/\s*\.\s*/g, '.').replace(/\s+/g, ' ').trim();
+    // Врачи, отмеченные в мастере (doctorIn): сначала по номеру врача в
+    // ЕМИАС, по ФИО на случай, если номер сменился.
+    function doctorPicked(r, list) {
+      const n = normName(doctorName(r));
+      return list.some((x) => x && ((x.id != null && String(x.id) === String(r.id)) || (x.name && n && normName(x.name) === n)));
+    }
+
+    // Фильтр адреса: «содержит» (addressContains) и точный список адресов,
+    // отмеченных в мастере (addressIn). Старые тесты передают filters без
+    // targetAddressOk: тогда только «содержит», как раньше.
+    const addressFiltered = (t) => !!(t.addressContains || Array.isArray(t.addressIn));
+    const addressOk = (t, address) => (filters.targetAddressOk
+      ? filters.targetAddressOk(t, address)
+      : !t.addressContains || filters.addressMatches(address, t.addressContains));
+
     async function search(t, ctx) {
       if (!SUPPORTED_SCENARIOS.has(t.scenario)) {
         return { candidates: [], rejected: [], notes: [UNSUPPORTED_MESSAGE], action: null };
@@ -1024,6 +1064,13 @@
           return { candidates: [], rejected: [], notes: [`Врача «${t.doctorContains}» сейчас нет среди свободных, жду, когда у него появятся окошки`], action: null };
         }
       }
+      // Врачи, отмеченные галочками в мастере.
+      if (Array.isArray(t.doctorIn)) {
+        resources = resources.filter((r) => doctorPicked(r, t.doctorIn));
+        if (!resources.length) {
+          return { candidates: [], rejected: [], notes: ['Отмеченных врачей сейчас нет среди свободных, жду, когда у них появятся окошки'], action: null };
+        }
+      }
 
       const candidates = [];
       let rejected = [];
@@ -1053,7 +1100,7 @@
           // запрос к ЕМИАС на каждой проверке ни к чему. Адрес из расписания
           // ниже всё равно сверяется ещё раз.
           const listAddress = (cr.room && cr.room.defaultAddress) || '';
-          const listMismatch = !!(t.addressContains && listAddress && !filters.addressMatches(listAddress, t.addressContains));
+          const listMismatch = !!(addressFiltered(t) && listAddress && !addressOk(t, listAddress));
           if (listMismatch && !verify) { addressMismatch++; skippedAddresses.add(listAddress); continue; }
           const body = { availableResourceId: r.id, complexResourceId: cr.id, period: p };
           if (isShift(t)) body.appointmentId = t.source.appointmentId;
@@ -1077,7 +1124,7 @@
           if (!address) { addressUnknown++; continue; }
           // Фильтр адреса с несколькими ключами («+знамя труда -шишкин», см.
           // filters.addressMatches) — на месте прежнего одиночного includes().
-          if (t.addressContains && !filters.addressMatches(address, t.addressContains)) { addressMismatch++; skippedAddresses.add(address); continue; }
+          if (addressFiltered(t) && !addressOk(t, address)) { addressMismatch++; skippedAddresses.add(address); continue; }
           if (listMismatch) {
             addressWarnings.push(`Адрес кабинета в списке врачей («${listAddress}») не совпал с адресом в расписании («${address}»). Этот кабинет при поиске мог бы отсеяться по ошибке, сообщите разработчику`);
           }
@@ -1282,7 +1329,105 @@
       return { ok: true, verified: true, message: 'Готово', newAppointment: verify.found, action: null };
     }
 
-    return { search, act, precheck };
+    // Адреса для мастера («Где» → «выбрать из списка»): где ЕМИАС принимает
+    // по этой цели. Берём адрес кабинета из того же списка кабинетов, что и
+    // при поиске (cr.room.defaultAddress): с ним потом и сравнивается адрес
+    // окошка. Если у кабинета адреса в списке нет, один раз смотрим его
+    // расписание, как сделала бы обычная проверка. Подпись: название
+    // поликлиники из ближайшего узла выше (lpuShortName/lpuName).
+    async function addresses(t, now) {
+      if (!SUPPORTED_SCENARIOS.has(t.scenario)) throw new Error(UNSUPPORTED_MESSAGE);
+      if (now < api.backoffUntil()) throw new Error('ЕМИАС попросил паузу. Попробуйте через минуту.');
+      const p = period(t, now);
+      const res = await listResources(t, p);
+      if (!res.ok) throw new Error(res.explained ? res.explained.message : 'ЕМИАС не отдал список кабинетов');
+      const found = new Map();
+      const add = (address, name) => {
+        const a = String(address || '').replace(/\s+/g, ' ').trim();
+        if (!a) return;
+        const key = a.toLowerCase().replace(/ё/g, 'е');
+        const prev = found.get(key);
+        if (!prev) found.set(key, { address: a, name: name || '' });
+        else if (!prev.name && name) prev.name = name;
+      };
+      const noAddress = [];
+      const seen = new Set();
+      (function walk(node, name, notAvail) {
+        if (Array.isArray(node)) { node.forEach((n) => walk(n, name, notAvail)); return; }
+        if (!node || typeof node !== 'object') return;
+        const title = node.lpuShortName || node.lpuName || name || '';
+        const selfNotAvail = notAvail || node.notAvailable === true || node.available === false;
+        if (!selfNotAvail && node.id && Array.isArray(node.complexResource) && 'arType' in node && !seen.has(node.id)) {
+          seen.add(node.id);
+          for (const cr of node.complexResource) {
+            const room = cr && cr.room && cr.room.defaultAddress;
+            if (room) add(room, title); else if (cr && cr.id != null) noAddress.push({ r: node, cr, name: title });
+          }
+        }
+        for (const [k, v] of Object.entries(node)) {
+          if (v && typeof v === 'object' && k !== 'complexResource') walk(v, title, selfNotAvail || /notAvailable/i.test(k));
+        }
+      })(res.json && res.json.payload, '', false);
+      let partial = false;
+      for (const { r, cr, name } of noAddress) {
+        if (now < api.backoffUntil()) { partial = true; break; }
+        const body = { availableResourceId: r.id, complexResourceId: cr.id, period: p };
+        if (isShift(t)) body.appointmentId = t.source.appointmentId;
+        if (isShift(t) && t.source.referralId) body.referralId = t.source.referralId;
+        if (isReferralBooking(t)) {
+          body.referralId = t.source.referralId;
+          if (t.purpose && t.purpose.inquiryPurposeId) body.inquiryPurposeId = t.purpose.inquiryPurposeId;
+        }
+        const s = await api.post('v4/saOrchestrator/getAvailableResourceScheduleInfo', body);
+        if (s.ok) add(scheduleAddress(s.json && s.json.payload, cr.id), name);
+      }
+      const items = [...found.values()].sort((x, y) => (x.name || '').localeCompare(y.name || '', 'ru') || x.address.localeCompare(y.address, 'ru'));
+      return { items, partial };
+    }
+
+    // Врачи для «врач» → «выбрать из списка…» в мастере: все, кого ЕМИАС
+    // показал по этому направлению или специальности, и те, к кому сейчас
+    // записаться нельзя (ветки notAvailable…). Их тоже можно отметить:
+    // охотник подождёт, пока у них появятся окошки. Расписание не
+    // запрашиваем, хватает одного запроса списка.
+    async function doctors(t, now) {
+      if (!SUPPORTED_SCENARIOS.has(t.scenario)) throw new Error(UNSUPPORTED_MESSAGE);
+      if (now < api.backoffUntil()) throw new Error('ЕМИАС попросил паузу. Попробуйте через минуту.');
+      const res = await listResources(t, period(t, now));
+      if (!res.ok) throw new Error(res.explained ? res.explained.message : 'ЕМИАС не отдал список врачей');
+      const spec = t.scenario === 'bookSpeciality';
+      const found = new Map();
+      (function walk(node, place, notAvail) {
+        if (Array.isArray(node)) { node.forEach((n) => walk(n, place, notAvail)); return; }
+        if (!node || typeof node !== 'object') return;
+        const here = node.lpuShortName || node.lpuName || place || '';
+        const selfNotAvail = notAvail || node.notAvailable === true || node.available === false;
+        const name = doctorName(node);
+        const looksLikeDoctor = node.id != null && name && ('arType' in node || node.mainDoctor || Array.isArray(node.complexResource));
+        // Без направления не показываем тех, кого поиск всё равно пропустит:
+        // онлайн-приём и запись только по направлению.
+        if (looksLikeDoctor && !(spec && (node.isTmk === true || node.availableByReferral === true))) {
+          const crs = Array.isArray(node.complexResource) ? node.complexResource : [];
+          const cr = crs.find((c) => c && c.room && c.room.defaultAddress);
+          const address = cr ? String(cr.room.defaultAddress).replace(/\s+/g, ' ').trim() : '';
+          const open = !selfNotAvail && crs.length > 0;
+          const key = String(node.id);
+          const prev = found.get(key);
+          if (!prev) found.set(key, { id: key, name, address, place: here, open });
+          else {
+            if (open) prev.open = true;
+            if (!prev.address && address) prev.address = address;
+          }
+        }
+        for (const [k, v] of Object.entries(node)) {
+          if (v && typeof v === 'object' && k !== 'complexResource' && k !== 'mainDoctor') walk(v, here, selfNotAvail || /notAvailable/i.test(k));
+        }
+      })(res.json && res.json.payload, '', false);
+      const items = [...found.values()].sort((x, y) => x.name.localeCompare(y.name, 'ru') || (x.address || '').localeCompare(y.address || '', 'ru'));
+      return { items };
+    }
+
+    return { search, act, precheck, addresses, doctors };
   }
 
   const api = { createTargets };
@@ -1311,6 +1456,18 @@
   function candidateKey(cand) {
     return cand.resourceId + ':' + cand.complexResourceId + ':' + cand.slot.startTime;
   }
+
+  // Запись к врачу без направления охотник не делает сам: перед ней ЕМИАС
+  // задаёт вопросы о самочувствии, и отвечать на них должен человек. В режиме
+  // mode: 'notify' охотник только сообщает о свободном окошке. Когда человек
+  // запишется, цель станет переносом этой записи (adoptExisting), а перенос
+  // вопросов не задаёт, и дальше охотник работает как обычно.
+  // Режим из настроек тут не важен: цель из тестовой сборки 0.1.9 с
+  // mode: 'auto' тоже только сообщает.
+  const notifyOnly = (t) => t.scenario === 'bookSpeciality';
+  // Об одном и том же окошке не сообщаем повторно. О другом сообщаем, если
+  // оно раньше прежнего или с прошлого сообщения прошло 10 минут.
+  const NOTIFY_REPEAT_MS = 10 * 60 * 1000;
 
   // Срок жизни метки «не тот же слот» после verifyFailed. Если слот всё это
   // время остаётся единственным кандидатом, цель не должна зависать на нём
@@ -1364,6 +1521,9 @@
       // Итог последней проверки по каждой цели («окошек пока нет» и т. п.):
       // его показывает панель, а в журнал он пишется, только когда меняется.
       lastResult: {},
+      // Режим «только сообщу» (запись без направления): о каком окошке уже
+      // сообщили, чтобы не пищать на каждой проверке об одном и том же.
+      notified: {},
     };
 
     const log = (msg) => emit('log', { at: now(), msg });
@@ -1377,6 +1537,7 @@
       state.pending = {};
       state.verifyFailedKey = {};
       state.lastResult = {};
+      state.notified = {};
       for (const t of state.list) state.byId[t.id] = { state: 'idle', note: '' };
       // Смена целей обнуляет подтверждение холостого прогона — иначе можно
       // было бы подтвердить одни цели, а незаметно подставить другие.
@@ -1472,6 +1633,8 @@
         : (addr, s) => addr.toLowerCase().includes(String(s).toLowerCase());
       if (best && t.addressContains && !addrOk(best.address, t.addressContains)) {
         w.push(`Адрес «${best.address}» не подошёл под фильтр «${t.addressContains}»`);
+      } else if (best && Array.isArray(t.addressIn) && filters && filters.addressInList && !filters.addressInList(best.address, t.addressIn)) {
+        w.push(`Адрес «${best.address}» не из отмеченных в списке`);
       }
       if (best && t.current && !t.anyTime && !t.near && new Date(best.slot.startTime) > new Date(t.current)) {
         w.push('Найденное окошко позже текущей записи');
@@ -1531,7 +1694,7 @@
           }
         }
         const best = r.candidates[0] || null;
-        if (best && targets.precheck) {
+        if (best && targets.precheck && !notifyOnly(t)) {
           let pc = null;
           try { pc = await targets.precheck(t, best); } catch (e) { pc = null; }
           if (pc && pc.blocked) {
@@ -1541,7 +1704,8 @@
         }
         items.push({
           targetId: t.id, title: t.title,
-          would: best ? { ...best.slot, address: best.address } : null,
+          ...(notifyOnly(t) ? { notify: true } : {}),
+          would: best ? { ...best.slot, address: best.address, ...(notifyOnly(t) && best.name ? { name: best.name } : {}) } : null,
           waiting: !best,
           paused: !best && !!r.paused,
           warnings: [...(r.addressWarnings || []), ...buildWarnings(t, best, r, appts)],
@@ -1599,6 +1763,7 @@
       state.pending = {};
       state.verifyFailedKey = {};
       state.lastResult = {};
+      state.notified = {};
       for (const t of state.list) state.byId[t.id] = { state: 'idle', note: '' };
       state.confirmed = gateFingerprint(state.list);
       state.lastReport = null;
@@ -1861,6 +2026,19 @@
               }
               // Либо срок истёк, либо появился другой кандидат — метка не актуальна.
               delete state.verifyFailedKey[t.id];
+            }
+
+            if (notifyOnly(t)) {
+              const last = state.notified[t.id];
+              const start = Date.parse(cand.slot.startTime);
+              const when = cand.slot.startTime.slice(0, 16).replace('T', ' ');
+              state.lastResult[t.id] = `свободно ${when}, запишитесь на сайте сами`;
+              if (!last || (last.key !== key && (start < last.start || now() - last.at >= NOTIFY_REPEAT_MS))) {
+                state.notified[t.id] = { key, start, at: now() };
+                log(`${t.title}: свободно ${when}${cand.address ? ', ' + cand.address : ''}. Запишитесь на сайте сами`);
+                emit('slotFound', { targetId: t.id, title: t.title, slot: cand.slot, address: cand.address, name: cand.name || null });
+              }
+              continue;
             }
 
             if (t.mode === 'confirm') {
@@ -2272,6 +2450,10 @@
     return {
       init,
       discover: () => discover.list(),
+      // Адреса для «Где» → «выбрать из списка» (см. targets.addresses).
+      addresses: (target) => targets.addresses(target, now()),
+      // Врачи для «врач» → «выбрать из списка» (см. targets.doctors).
+      doctors: (target) => targets.doctors(target, now()),
       // Запись к врачу без направления: список специальностей и цели визита.
       specialities: () => discover.specialities(),
       specialityPurposes: (option) => discover.purposes(option),
@@ -2383,20 +2565,29 @@
         // значит, без ограничения, и поля в цели нет.
         ...(Array.isArray(form.weekdays) && form.weekdays.length > 0 && form.weekdays.length < 7
           ? { weekdays: [...new Set(form.weekdays.map(Number))].sort((a, b) => a - b) } : {}),
+        // Своё время у каждого дня недели (normalizeForm кладёт его, только
+        // если у отмеченных дней оно разное; одинаковое — в timeFrom/timeTo).
+        ...(form.dayTimes && Object.keys(form.dayTimes).length ? { dayTimes: cloneDayTimes(form.dayTimes) } : {}),
         addressContains: form.where === 'sameCampus' ? stripCampus(option.address)
           : form.where === 'contains' ? (form.addressContains || null) : null,
+        // Адреса, отмеченные галочками в списке из ЕМИАС: сравниваются целиком.
+        ...(form.where === 'pick' ? { addressIn: [...new Set((form.addrPick || []).map((a) => String(a).trim()).filter(Boolean))] } : {}),
         prefer: form.preferUntil ? { until: form.preferUntil, timeTo: form.preferTimeTo || null } : null,
         near: form.nearStart && form.nearEnd ? { start: form.nearStart, end: form.nearEnd } : null,
         // Запас на дорогу между записями — всегда (см. travelOk в core/filters.js):
         // галку в мастере убрали, снимать её смысла нет.
         respectTravel: true,
         doctorContains: (form.doctorContains || '').trim() || null,
+        // Врачи, отмеченные галочками в списке из ЕМИАС: номер врача и ФИО.
+        ...(form.doctor === 'pick' ? { doctorIn: cleanDoctors(form.docPick) } : {}),
         travelMs: 60 * 60000,
         minLeadMs: 2 * 60 * 60000,
         // По умолчанию после первой записи останавливаемся: время приёма не
         // должно неожиданно «уезжать». «Искать ещё раньше» — явный выбор.
         keepImproving: option.scenario !== 'bookReferral' && form.afterBooking === 'improve',
-        mode: form.mode === 'confirm' ? 'confirm' : 'auto',
+        // Без направления охотник только сообщает о свободном окошке:
+        // перед записью ЕМИАС спрашивает о самочувствии, отвечает человек.
+        mode: option.scenario === 'bookSpeciality' ? 'notify' : form.mode === 'confirm' ? 'confirm' : 'auto',
         purpose: option.scenario === 'bookSpeciality' ? specialityPurpose(option, form)
           : (option.source && option.source.needPurpose) ? (() => {
             const chosen = INQUIRY_PURPOSES[form.purpose === 'documents' ? 'documents' : 'unwell'];
@@ -2425,9 +2616,89 @@
 
     // «кроме вт» или «только пн, ср»: что короче.
     const WD_SHORT = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
+
+    // Время одной строкой: «10:00–14:00», «до 11:00», «после 18:00» и
+    // «после 18:00 или до 9:00» (с позже до: до и после работы).
+    function timeText(x, y) {
+      if (x && y) return x > y ? `после ${x} или до ${y}` : `${x}–${y}`;
+      if (x) return 'после ' + x;
+      if (y) return 'до ' + y;
+      return '';
+    }
+    const cloneDayTimes = (dt) => {
+      const out = {};
+      for (const [k, v] of Object.entries(dt || {})) out[String(k)] = { from: (v && v.from) || '', to: (v && v.to) || '' };
+      return out;
+    };
+    // Строки «часы по дням» мастера: отмечен ли день и его время. Своё время
+    // дня (form.dayTimes) или, если его нет, общее (form.timeFrom/timeTo).
+    function dayRows(form) {
+      const f = form || {};
+      const on = Array.isArray(f.weekdays) && f.weekdays.length ? f.weekdays.map(Number) : [0, 1, 2, 3, 4, 5, 6];
+      return [0, 1, 2, 3, 4, 5, 6].map((i) => {
+        const own = f.dayTimes && f.dayTimes[String(i)];
+        return { on: on.includes(i), from: own ? own.from || '' : f.timeFrom || '', to: own ? own.to || '' : f.timeTo || '' };
+      });
+    }
+    // Кнопки времени мастера: одно время у всех отмеченных дней.
+    const TIME_CHIPS = [
+      ['any', 'любое', '', ''],
+      ['morning', 'утром', '', '12:00'],
+      ['day', 'днём', '12:00', '18:00'],
+      ['evening', 'вечером', '18:00', ''],
+    ];
+    // Какая кнопка времени нажата. «Своё…», если его выбрали явно
+    // (form.timeChip) или время не совпадает ни с одной готовой кнопкой.
+    function timeChipOf(form) {
+      const f = form || {};
+      if (f.timeChip === 'own') return 'own';
+      const c = TIME_CHIPS.find(([, , a, b]) => (f.timeFrom || '') === a && (f.timeTo || '') === b);
+      return c ? c[0] : 'own';
+    }
+    // «пн до 11:00; ср после 18:00; чт, пт в любое время»: дни с одинаковым
+    // временем вместе, в порядке недели.
+    function dayTimesText(dayTimes, weekdays) {
+      const days = Array.isArray(weekdays) && weekdays.length ? weekdays.map(Number) : [0, 1, 2, 3, 4, 5, 6];
+      const groups = [];
+      for (const i of [...new Set(days)].sort((a, b) => a - b)) {
+        const v = (dayTimes && dayTimes[String(i)]) || {};
+        const text = timeText(v.from, v.to) || 'в любое время';
+        const g = groups.find((x) => x.text === text);
+        if (g) g.days.push(WD_SHORT[i]); else groups.push({ text, days: [WD_SHORT[i]] });
+      }
+      return groups.map((g) => `${g.days.join(', ')} ${g.text}`).join('; ');
+    }
+    // Отмеченные врачи без повторов: { id, name }.
+    function cleanDoctors(list) {
+      const out = [];
+      for (const d of list || []) {
+        if (!d || (d.id == null && !d.name)) continue;
+        const id = d.id != null ? String(d.id) : null;
+        if (id && out.some((x) => x.id === id)) continue;
+        out.push({ id, name: String(d.name || '').trim() });
+      }
+      return out;
+    }
+    // Врачи из списка для описания: один-два по фамилиям, больше числом.
+    function doctorInText(list) {
+      const a = (list || []).map((d) => d && d.name).filter(Boolean);
+      const n = (list || []).length;
+      if (!n) return 'врач: не выбран';
+      if (n <= 2 && a.length === n) return (n === 1 ? 'к врачу ' : 'к врачам ') + a.join(' или ');
+      return `к ${n} ${plural(n, ['врачу', 'врачам', 'врачам'])} из списка`;
+    }
+    // Адреса из списка для описания: один-два по именам, больше числом.
+    function addressInText(list) {
+      const a = (list || []).filter(Boolean);
+      if (!a.length) return 'адрес: не выбран';
+      if (a.length <= 2) return 'адрес: ' + a.join(' или ');
+      return `по ${a.length} ${plural(a.length, ['адресу', 'адресам', 'адресам'])} из списка`;
+    }
     function weekdaysText(list) {
       const on = [...new Set(list.map(Number))].filter((i) => i >= 0 && i < 7).sort((a, b) => a - b);
       const off = [0, 1, 2, 3, 4, 5, 6].filter((i) => !on.includes(i));
+      if (on.join() === '0,1,2,3,4') return 'по будням';
+      if (on.join() === '5,6') return 'по выходным';
       return off.length <= on.length ? 'кроме ' + off.map((i) => WD_SHORT[i]).join(', ') : 'только ' + on.map((i) => WD_SHORT[i]).join(', ');
     }
 
@@ -2455,26 +2726,36 @@
         else if (!t.current && !t.near) parts.push('в ближайшие дни');
       }
 
-      if (Array.isArray(t.weekdays) && t.weekdays.length && t.weekdays.length < 7) parts.push(weekdaysText(t.weekdays));
-      if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) parts.push(`время после ${t.timeFrom} или до ${t.timeTo}`);
+      const hasDayTimes = t.dayTimes && Object.keys(t.dayTimes).length;
+      if (hasDayTimes) parts.push(dayTimesText(t.dayTimes, t.weekdays));
+      else if (Array.isArray(t.weekdays) && t.weekdays.length && t.weekdays.length < 7) parts.push(weekdaysText(t.weekdays));
+      if (hasDayTimes) { /* время уже названо по дням */ }
+      else if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) parts.push(`время после ${t.timeFrom} или до ${t.timeTo}`);
       else if (t.timeFrom && t.timeTo) parts.push(`время с ${t.timeFrom} до ${t.timeTo}`);
       else if (t.timeFrom) parts.push(`время после ${t.timeFrom}`);
       else if (t.timeTo) parts.push(`время до ${t.timeTo}`);
       if (t.addressContains) parts.push(`адрес: ${humanFilter(t.addressContains)}`);
+      if (Array.isArray(t.addressIn)) parts.push(addressInText(t.addressIn));
       if (t.doctorContains) parts.push(`врач: ${humanFilter(t.doctorContains)}`);
+      if (Array.isArray(t.doctorIn)) parts.push(doctorInText(t.doctorIn));
       if (t.prefer) {
         let preferText = `сначала предпочитаю до ${dayHuman(t.prefer.until)}`;
         if (t.prefer.timeTo) preferText += `, до ${t.prefer.timeTo}`;
         parts.push(preferText);
       }
       if (t.purpose) parts.push(`цель визита: ${purposeTitle(t.purpose)}`);
-      parts.push(t.mode === 'confirm' ? 'уточняю перед записью' : 'записываю сразу');
-      parts.push(t.keepImproving ? 'после записи ищу ещё раньше' : 'после записи останавливаюсь');
+      if (t.mode === 'notify' && t.scenario === 'bookSpeciality') {
+        parts.push('сообщаю о свободном окошке, записываетесь вы');
+        parts.push(t.keepImproving ? 'после вашей записи ищу ещё раньше и переношу' : 'после вашей записи останавливаюсь');
+      } else {
+        parts.push(t.mode === 'confirm' ? 'уточняю перед записью' : 'записываю сразу');
+        parts.push(t.keepImproving ? 'после записи ищу ещё раньше' : 'после записи останавливаюсь');
+      }
 
       // bookDoctor и bookLdp — запись по направлению без текущей записи, для неё
       // отдельная формулировка «Запишу к <специальность> / на <исследование> по
       // направлению до <дата>» вместо общего «<title>: …» — дата уже учтена в head.
-      if (t.scenario === 'bookSpeciality') return `Запишу к врачу «${t.title}» без направления, ${parts.join(', ')}`;
+      if (t.scenario === 'bookSpeciality') return `${t.mode === 'notify' ? 'Найду окошко' : 'Запишу'} к врачу «${t.title}» без направления, ${parts.join(', ')}`;
       if (byReferral) {
         const last = t.dateTo || t.deadline || null;
         const head = `Запишу ${t.scenario === 'bookLdp' ? 'на' : 'к'} ${t.title} по направлению` + (last ? ` до ${dayHuman(last)}` : '');
@@ -2489,6 +2770,7 @@
       if (item.blocked) head = `${item.title}: сам охотник записать не сможет`;
       else if (item.paused) head = `${item.title}: не успел проверить, ЕМИАС попросил паузу. Проверю на следующем цикле`;
       else if (item.waiting) head = `${item.title}: подходящих окошек пока нет, жду`;
+      else if (item.would && item.notify) head = `${item.title}: сообщил бы о свободном окошке ${human(item.would.startTime)} · ${item.would.address}${item.would.name ? ' · ' + item.would.name : ''}`;
       else if (item.would) head = `${item.title}: записал бы на ${human(item.would.startTime)} · ${item.would.address}`;
       // Цель уже выполнена (например, запись к этому врачу уже есть): причина в заметке.
       else head = `${item.title}: искать не нужно`;
@@ -2636,26 +2918,28 @@
         Object.assign(f, { whenPreset: 'custom', dateFrom: t.onlyDay, dateTo: t.onlyDay, timeFrom: tf, timeTo: tt });
       } else if (t.onlyDay && t.current) {
         f.whenPreset = 'sameDay';
-      } else if (t.dateFrom || t.dateTo || (Array.isArray(t.weekdays) && t.weekdays.length)) {
+      } else if (t.dateFrom || t.dateTo || (Array.isArray(t.weekdays) && t.weekdays.length) || tf || tt
+        || (t.dayTimes && Object.keys(t.dayTimes).length)) {
+        // «Только утром» и подобные старые варианты тоже сюда: в мастере
+        // 0.1.10 это часы по дням, одинаковые у всех дней.
         Object.assign(f, { whenPreset: 'custom', dateFrom: t.dateFrom || '', dateTo: t.dateTo || '', timeFrom: tf, timeTo: tt });
-      } else if (!tf && tt) Object.assign(f, { whenPreset: 'morning', morningTo: tt });
-      else if (tf && !tt) Object.assign(f, { whenPreset: 'evening', eveningFrom: tf });
-      else if (tf && tt && tf > tt) Object.assign(f, { whenPreset: 'work', workFrom: tf, workTo: tt });
-      else if (tf || tt) Object.assign(f, { whenPreset: 'custom', dateFrom: '', dateTo: '', timeFrom: tf, timeTo: tt });
-      else f.whenPreset = 'asap';
+      } else f.whenPreset = 'asap';
       f.weekdays = Array.isArray(t.weekdays) && t.weekdays.length ? [...t.weekdays] : null;
+      f.dayTimes = t.dayTimes && Object.keys(t.dayTimes).length ? cloneDayTimes(t.dayTimes) : null;
 
-      if (!t.addressContains) f.where = 'any';
+      if (Array.isArray(t.addressIn)) Object.assign(f, { where: 'pick', addrPick: [...t.addressIn] });
+      else if (!t.addressContains) f.where = 'any';
       else if (option && option.address && t.addressContains === stripCampus(option.address)) f.where = 'sameCampus';
       else {
         const tags = filterToTags(t.addressContains);
         Object.assign(f, { where: 'list', addrAny: tags.any, addrNone: tags.none });
       }
-      if (t.doctorContains) {
+      if (Array.isArray(t.doctorIn)) Object.assign(f, { doctor: 'pick', docPick: cleanDoctors(t.doctorIn) });
+      else if (t.doctorContains) {
         const tags = filterToTags(t.doctorContains);
         Object.assign(f, { doctor: 'byName', docAny: tags.any, docNone: tags.none });
       } else f.doctor = 'any';
-      f.mode = t.mode === 'confirm' ? 'confirm' : 'auto';
+      f.mode = t.mode === 'confirm' ? 'confirm' : t.mode === 'notify' ? 'notify' : 'auto';
       f.afterBooking = t.keepImproving ? 'improve' : 'stop';
       if (t.prefer) { f.preferUntil = t.prefer.until; f.preferTimeTo = t.prefer.timeTo || ''; }
       if (t.near) { f.nearStart = t.near.start; f.nearEnd = t.near.end; }
@@ -2667,6 +2951,34 @@
       return f;
     }
 
+    // Форма, сохранённая мастером до 0.1.10: «только утром», «только
+    // вечером» и «до или после работы» теперь часы по дням, одинаковые у
+    // всех дней. Остальное как было.
+    function upgradeForm(form) {
+      const f = { ...(form || {}) };
+      const conv = {
+        morning: ['', f.morningTo || '12:00'],
+        evening: [f.eveningFrom || '18:00', ''],
+        work: [f.workFrom || '18:00', f.workTo || '09:00'],
+      }[f.whenPreset];
+      if (conv) Object.assign(f, { whenPreset: 'custom', dateFrom: '', dateTo: '', weekdays: null, dayTimes: null, timeFrom: conv[0], timeTo: conv[1] });
+      delete f.morningTo; delete f.eveningFrom; delete f.workFrom; delete f.workTo;
+      if (f.where === 'contains') f.where = 'list';
+      if (!Array.isArray(f.addrPick)) f.addrPick = [];
+      if (!Array.isArray(f.docPick)) f.docPick = [];
+      return f;
+    }
+
+    // Старый фильтр адреса «Подходят / Кроме» → галочки у подходящих адресов
+    // из списка ЕМИАС. matches — addressMatches из ядра.
+    function pickFromTags(addresses, any, none, matches) {
+      const filter = tagsToFilter(any, none);
+      if (!filter) return [];
+      return (addresses || []).filter((a) => matches(a, filter));
+    }
+
+    const weekdayOfKey = (ymd) => { const [y, m, d] = String(ymd).slice(0, 10).split('-').map(Number); return (new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 6) % 7; };
+
     function normalizeForm(form) {
       const f = { ...(form || {}) };
       // Готовые варианты «когда» из мастера (фраза на шаге 2) → when и время.
@@ -2677,7 +2989,7 @@
         // Границу можно поправить в мастере («утром, до 11:00»). Она живёт в
         // своих полях (morningTo, eveningFrom, workFrom/workTo), а не в
         // timeFrom/timeTo: там могло остаться время от «своих дат».
-        const timeOnly = (from, to) => { f.when = 'range'; f.dateFrom = ''; f.dateTo = ''; f.weekdays = null; f.timeFrom = from; f.timeTo = to; };
+        const timeOnly = (from, to) => { f.when = 'range'; f.dateFrom = ''; f.dateTo = ''; f.weekdays = null; f.dayTimes = null; f.timeFrom = from; f.timeTo = to; };
         if (f.whenPreset === 'asap') f.when = 'earlier';
         else if (f.whenPreset === 'sameDay') f.when = 'sameDayEarlier';
         else if (f.whenPreset === 'morning') timeOnly('', f.morningTo || '12:00');
@@ -2694,10 +3006,25 @@
       }
       if (f.doctor !== 'byName') f.doctorContains = '';
       if (f.when === 'range') {
-        if (f.dateFrom && f.dateFrom === f.dateTo) { f.when = 'onlyDay'; f.day = f.dateFrom; f.dateFrom = ''; f.dateTo = ''; f.weekdays = null; }
+        // Часы по дням: у отмеченных дней одинаковое время → общее
+        // timeFrom/timeTo, как раньше; разное → dayTimes по каждому дню.
+        const rows = dayRows(f);
+        const single = f.dateFrom && f.dateFrom === f.dateTo;
+        const days = single ? [weekdayOfKey(f.dateFrom)] : rows.map((r, i) => (r.on ? i : -1)).filter((i) => i >= 0);
+        const same = days.every((i) => rows[i].from === rows[days[0]].from && rows[i].to === rows[days[0]].to);
+        if (!days.length || same) {
+          const r = days.length ? rows[days[0]] : { from: f.timeFrom || '', to: f.timeTo || '' };
+          f.timeFrom = r.from; f.timeTo = r.to; f.dayTimes = null;
+        } else {
+          f.timeFrom = ''; f.timeTo = '';
+          f.dayTimes = {};
+          for (const i of days) f.dayTimes[String(i)] = { from: rows[i].from, to: rows[i].to };
+        }
+        if (single) { f.when = 'onlyDay'; f.day = f.dateFrom; f.dateFrom = ''; f.dateTo = ''; f.weekdays = null; }
       } else {
-        f.dateFrom = ''; f.dateTo = ''; f.timeFrom = ''; f.timeTo = ''; f.weekdays = null;
+        f.dateFrom = ''; f.dateTo = ''; f.timeFrom = ''; f.timeTo = ''; f.weekdays = null; f.dayTimes = null;
       }
+      if (f.where === 'pick') f.addressContains = '';
       return f;
     }
 
@@ -2705,6 +3032,8 @@
       normalizeForm, formFromTarget, filterToTags, cleanTag, tagsToFilter, humanFilter,
       buildTarget, describeTarget, describeDryRunItem, saveConfig, loadConfig, applyBookedUpdate, human, stripCampus, KEY,
       INQUIRY_PURPOSES, shouldShowThanks, bookedHeadline, specialityPurpose, weekdaysText,
+      timeText, dayRows, dayTimesText, addressInText, upgradeForm, pickFromTags, TIME_CHIPS, timeChipOf,
+      doctorInText, cleanDoctors,
     };
   }
 
@@ -2731,16 +3060,12 @@
   window.__emiasSlotHunterMounted = true;
 
   const { create, createUiState } = globalThis.EmiasCore;
+  const EmiasAddressMatches = globalThis.EmiasCore.addressMatches;
   const ui = createUiState();
   const storage = window.localStorage;
-  // Запись к врачу без направления скрыта везде, и в тестовых сборках тоже:
-  // перед записью ЕМИАС часто просит анкету о симптомах, а заполнять её
-  // заранее охотник не будет (медицинская сортировка, риск злоупотребления).
-  // Код оставлен; для проверки разработчиком включается вручную в консоли:
-  // localStorage.setItem('emiasSlotHunter:experiment:speciality', '1').
-  const SPECIALITY_BOOKING = (() => {
-    try { return storage.getItem('emiasSlotHunter:experiment:speciality') === '1'; } catch (e) { return false; }
-  })();
+  // Запись к врачу без направления: охотник только сообщает о свободном
+  // окошке (mode: 'notify'). Перед такой записью ЕМИАС часто спрашивает о
+  // самочувствии, и отвечать на эти вопросы должен сам человек, а не скрипт.
 
   /* ==================== состояние мастера (переменная модуля) ==================== */
   // Ничего отсюда не пишется в хранилище раньше шага 3 — см. requirements.
@@ -2765,6 +3090,8 @@
     editing: false,
     prefill: null,             // что выбрать на шаге 1 при правке: { ids, forms, targets }
     editNotRestored: [],       // при правке: цели, чьи прежние условия не восстановились точно
+    addrLists: {},              // option.id -> адреса из ЕМИАС для «выбрать из списка…»
+    docLists: {},               // option.id -> врачи из ЕМИАС для «врач» → «выбрать из списка…»
   };
 
   let core = null;
@@ -2777,6 +3104,9 @@
     try { const saved = JSON.parse(window.localStorage.getItem(LOG_KEY)); return Array.isArray(saved) ? saved.slice(0, 40) : []; } catch (e) { return []; }
   })();
   const pendingConfirms = {}; // targetId -> { payload, expiresAt, tickId }
+  // «Есть окошко» для записи без направления (mode: 'notify'): записывается
+  // сам человек, карточка висит, пока он не нажмёт «Понятно».
+  const slotNotices = {}; // targetId -> { node, beepUntil }
   // Узлы карточек «записать не удалось» (Task 12c minor): answerConfirm их
   // выводит УЖЕ после того, как отвязал карточку от pendingConfirms, и сама
   // держит на экране ещё RESULT_NOTE_MS — clearAllConfirmCards() их не
@@ -2823,6 +3153,16 @@
   }
 
   function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+  // Перерисовка того же шага не должна уводить панель наверх. Кто был внизу,
+  // у кнопки «Далее», остаётся внизу, даже если выше добавилась строка.
+  function keepScroll(fn) {
+    const el = dom.panel;
+    if (!el) { fn(); return; }
+    const top = el.scrollTop;
+    const atBottom = top > 0 && top + el.clientHeight >= el.scrollHeight - 4;
+    fn();
+    el.scrollTop = atBottom ? el.scrollHeight : top;
+  }
 
   function hhmm(ts) {
     if (!ts) return '—';
@@ -2939,11 +3279,16 @@
     attention.title = document.title;
     attention.ticks = 0;
     attention.id = setInterval(() => {
-      if (!Object.keys(pendingConfirms).length) { stopAttention(); return; }
+      const asking = Object.keys(pendingConfirms).length > 0;
+      const notices = Object.values(slotNotices);
+      if (!asking && !notices.length) { stopAttention(); return; }
       attention.ticks++;
-      document.title = attention.ticks % 2 ? '❗ Нужен ответ · ЕМИАС' : attention.title;
+      document.title = attention.ticks % 2 ? (asking ? '❗ Нужен ответ · ЕМИАС' : '❗ Есть окошко · ЕМИАС') : attention.title;
       const looking = typeof document.hasFocus === 'function' && document.hasFocus() && !document.hidden;
-      if (attention.ticks % 6 === 0 && !looking) playBeep();
+      // О свободном окошке пищим первые 2 минуты, дальше только мигаем:
+      // человек может быть далеко, а писк всю ночь никому не нужен.
+      const beep = asking || notices.some((n) => Date.now() < n.beepUntil);
+      if (attention.ticks % 6 === 0 && !looking && beep) playBeep();
     }, 1000);
   }
   function stopAttention() {
@@ -3082,6 +3427,8 @@
       .esh-note { color: #666; font-size: 12px; line-height: 1.4; margin: 4px 0 8px; }
       .esh-note.esh-under { margin: 0 0 8px; }
       .esh-spec { border-top: 1px solid #eee; padding-top: 10px; margin-top: 4px; }
+      .esh-spec-warn { background: #fff8ea; border: 1px solid #e0b84b; border-radius: 8px; padding: 2px 10px; margin: 4px 0 8px; font-size: 12px; line-height: 1.4; color: #3a3220; }
+      .esh-spec-warn p { margin: 6px 0; }
       .esh-people-box { margin-bottom: 8px; }
       .esh-people { display: flex; flex-wrap: wrap; gap: 6px; }
       .esh-person { border: 1px solid #cfd6e0; background: #fff; color: #333; border-radius: 8px; padding: 6px 10px; font: inherit; font-size: 13px; cursor: pointer; }
@@ -3110,27 +3457,45 @@
       .esh-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
       .esh-chip { border: 1px solid #cfd6e0; background: #fff; color: #333; border-radius: 999px; padding: 6px 11px; font: inherit; font-size: 13px; cursor: pointer; min-height: 34px; }
       .esh-chip.on { background: #e4effb; border-color: #2e7dd7; color: #1d5fae; font-weight: 600; }
-      .esh-wd { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin: 2px 0 8px; }
-      .esh-wd button { border: 1px solid #cfd6e0; background: #fff; color: #333; border-radius: 8px; padding: 6px 0; font: inherit; font-size: 13px; cursor: pointer; min-height: 34px; }
-      .esh-wd button.on { background: #2e7dd7; border-color: #2e7dd7; color: #fff; }
       .esh-mhead { display: flex; align-items: center; justify-content: space-between; margin: 4px 0; font-size: 14px; }
       .esh-mhead button { border: 0; background: none; color: #2e7dd7; font-size: 20px; width: 40px; height: 36px; cursor: pointer; }
       .esh-mhead button:disabled { color: #c3c8cf; cursor: default; }
       .esh-cal { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; text-align: center; }
-      .esh-cal .h { font-size: 11px; color: #777; padding: 2px 0; }
+      .esh-cal label.wd { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 2px 0 6px; font-size: 12px; color: #444; cursor: pointer; }
+      .esh-cal label.wd.off { color: #aab0b8; }
+      .esh-card .esh-cal label.wd input { width: 16px; height: 16px; margin: 0; accent-color: #2e7dd7; cursor: pointer; }
       .esh-cal button { border: 0; background: none; color: #222; font: inherit; font-size: 14px; height: 36px; border-radius: 8px; cursor: pointer; padding: 0; }
       .esh-cal button:disabled { color: #c3c8cf; cursor: default; }
       .esh-cal button.in { background: #e4effb; border-radius: 0; }
       .esh-cal button.edge { background: #2e7dd7; color: #fff; }
       .esh-cal button.skip { color: #aab0b8; text-decoration: line-through; }
       .esh-cal button.today { box-shadow: inset 0 0 0 1.5px #2e7dd7; }
+      .esh-cal button.pre { background: #eef4fc; border-radius: 0; }
+      .esh-tsec { border-top: 1px solid #eef0f3; margin-top: 10px; padding-top: 10px; }
+      .esh-chip.esh-tchip { display: inline-flex; flex-direction: column; align-items: center; line-height: 1.2; padding: 5px 11px; border-radius: 12px; }
+      .esh-tchip small { font-size: 11px; color: #6b7480; font-weight: 400; }
+      .esh-tchip.on small { color: #1d5fae; }
       .esh-sum { font-size: 12px; color: #666; margin: 8px 0 2px; display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
       .esh-link { border: 0; background: none; color: #2e7dd7; font: inherit; font-size: 12px; padding: 0; cursor: pointer; text-decoration: underline; }
       .esh-lines { display: flex; flex-direction: column; gap: 4px; font-size: 15px; margin-top: 8px; }
       .esh-line { line-height: 1.6; }
       .esh-lead { margin-bottom: 2px; }
-      .esh-slot { font: inherit; color: #1f6fc9; background: none; border: none; padding: 0 1px; cursor: pointer; border-bottom: 1.5px dashed #8db6e6; line-height: 1.3; }
+      .esh-slot { color: #1f6fc9; padding: 0 1px; cursor: pointer; border-bottom: 1.5px dashed #8db6e6; line-height: 1.3; }
       .esh-slot:hover, .esh-slot.open { background: #eaf2fc; }
+      .esh-slot:focus-visible { outline: 2px solid #2e7dd7; outline-offset: 2px; }
+      .esh-days { margin: 2px 0 0; }
+      .esh-day { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 6px; align-items: center; padding: 5px 0; border-top: 1px solid #f0f2f5; font-size: 13px; }
+      .esh-day:first-child { border-top: 0; }
+      .esh-day .esh-range { margin: 0; flex-wrap: wrap; }
+      .esh-addr-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; color: #555; margin: 6px 0 2px; }
+      .esh-addr-head > span { flex: 1; }
+      .esh-addr-head .esh-link { white-space: nowrap; flex: none; }
+      .esh-addr { display: flex; gap: 10px; align-items: flex-start; padding: 7px 2px; border-top: 1px solid #f0f2f5; cursor: pointer; }
+      .esh-addr:first-child { border-top: 0; }
+      .esh-card .esh-addr input[type=checkbox] { width: 18px; height: 18px; margin: 2px 0 0; flex: none; accent-color: #2e7dd7; }
+      .esh-addr .a { font-size: 13px; color: #222; }
+      .esh-addr .n { display: block; font-size: 12px; color: #777; }
+      .esh-addr .n.closed { color: #a0602a; }
       .esh-drop { border: 1px solid #e3e8ee; border-radius: 10px; padding: 4px; margin: 2px 0 6px; background: #fff; box-shadow: 0 4px 14px rgba(20,30,50,.08); }
       .esh-drop-opt { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; font: inherit; font-size: 14px; text-align: left; background: none; border: none; padding: 8px 10px; border-radius: 7px; cursor: pointer; color: #222; }
       .esh-drop-opt:hover { background: #f3f6fa; }
@@ -3418,6 +3783,8 @@
     wizard.step = step;
     showPanel();
     if (step === 1) {
+      wizard.addrLists = {};
+      wizard.docLists = {};
       // Мастер открывается для того же человека, для которого идёт поиск.
       const saved = ui.loadConfig(storage);
       wizard.personKey = (saved && saved.personKey) || null;
@@ -3470,7 +3837,7 @@
       const o = all.find((x) => x.id === id);
       if (!o || isSelected(o)) continue;
       wizard.selected.push(o);
-      if (p.forms[id]) { wizard.forms[id] = { ...p.forms[id], open: null }; continue; }
+      if (p.forms[id]) { wizard.forms[id] = { ...ui.upgradeForm(p.forms[id]), open: null }; continue; }
       // Условия не сохранены (поиск запускала прошлая версия): собираем
       // форму из самой цели и сверяем, что получилось то же самое.
       const old = p.targets.find((t) => t.id === id);
@@ -3544,9 +3911,7 @@
       // всё равно показываем.
       const [options, specs] = await Promise.all([
         core.discover(),
-        SPECIALITY_BOOKING
-          ? core.specialities().then((list) => ({ list }), (e) => ({ error: (e && e.message) || 'не загрузился' }))
-          : Promise.resolve({ list: [] }),
+        core.specialities().then((list) => ({ list }), (e) => ({ error: (e && e.message) || 'не загрузился' })),
       ]);
       wizard.options = options;
       wizard.specialities = specs.list || null;
@@ -3576,7 +3941,7 @@
       onchange: (e) => {
         toggleOption(option, e.target.checked);
         // Снятая специальность возвращается в список «выберите врача…».
-        if (option.scenario === 'bookSpeciality' && !e.target.checked) renderStep1(wizard.options);
+        if (option.scenario === 'bookSpeciality' && !e.target.checked) keepScroll(() => renderStep1(wizard.options));
       },
     });
     box.appendChild(h('label', { class: 'esh-row' }, [
@@ -3612,7 +3977,7 @@
     }
     const list = h('div', {}, options.map(renderOptionRow));
     dom.panel.appendChild(list);
-    if (SPECIALITY_BOOKING) dom.panel.appendChild(renderSpecialityBlock());
+    dom.panel.appendChild(renderSpecialityBlock());
     const next = h('button', {
       class: 'esh-btn primary', text: 'Далее', disabled: wizard.selected.length === 0,
       onclick: () => openWizard(2),
@@ -3667,6 +4032,11 @@
   function renderSpecialityBlock() {
     const box = h('div', { class: 'esh-spec' });
     box.appendChild(h('div', { class: 'esh-sublabel', text: 'Записаться к врачу без направления' }));
+    box.appendChild(h('div', { class: 'esh-spec-warn' }, [
+      h('p', { text: '⚠ Здесь охотник не записывает сам. Он найдёт свободное окошко и сообщит вам, а записываетесь в ЕМИАС вы самостоятельно.' }),
+      h('p', { text: 'Почему: перед записью без направления ЕМИАС спрашивает о самочувствии. Отвечать на эти вопросы должны вы, а не скрипт.' }),
+      h('p', { text: 'Или запишитесь сами на любое свободное время, а потом выберите эту запись в охотнике: он будет искать окошки раньше и перенесёт запись. При переносе ЕМИАС вопросов не задаёт.' }),
+    ]));
     const chosen = wizard.selected.filter((o) => o.scenario === 'bookSpeciality');
     for (const o of chosen) {
       box.appendChild(renderOptionRow(o));
@@ -3684,7 +4054,7 @@
         const picked = specs.find((o) => o.id === e.target.value);
         if (!picked || picked.supported === false) return;
         toggleOption(picked, true);
-        renderStep1(wizard.options);
+        keepScroll(() => renderStep1(wizard.options));
       },
     }, [
       h('option', { value: '', text: chosen.length ? 'добавить ещё врача…' : 'выберите врача…' }),
@@ -3692,7 +4062,7 @@
         text: o.supported === false ? `${o.title} (пока не умею)` : o.title })),
     ]);
     box.appendChild(select);
-    box.appendChild(h('p', { class: 'esh-note', text: 'Например, к терапевту или педиатру. Охотник запишет к любому свободному врачу этой специальности, а на шаге 2 можно выбрать адрес и врача по фамилии.' }));
+    box.appendChild(h('p', { class: 'esh-note', text: 'Например, к терапевту или педиатру. На шаге 2 можно выбрать адрес и врача по фамилии.' }));
     return box;
   }
 
@@ -3723,8 +4093,8 @@
         day: '', dateFrom: '', dateTo: '', timeFrom: '', timeTo: '',
         where: option.address ? 'sameCampus' : 'any', addressContains: '',
         respectTravel: true, mode: 'auto', purpose: 'unwell', afterBooking: 'stop',
-        addrAny: [], addrNone: [], doctor: 'any', docAny: [], docNone: [], open: null, whenPreset: 'asap',
-        weekdays: null, calMonth: '', morningTo: '', eveningFrom: '', workFrom: '', workTo: '',
+        addrAny: [], addrNone: [], addrPick: [], doctor: 'any', docAny: [], docNone: [], docPick: [], open: null, whenPreset: 'asap',
+        weekdays: null, dayTimes: null, timeChip: null, calMonth: '', calPending: false,
         specPurposeId: null,
     };
   }
@@ -3740,10 +4110,7 @@
   const WHEN_PRESETS = {
     asap: 'как можно раньше',
     sameDay: 'в тот же день, но раньше',
-    morning: 'утром, до 12:00',
-    evening: 'вечером, после 18:00',
-    work: 'до 9:00 или после 18:00',
-    custom: 'в выбранные даты и время',
+    custom: 'выберите дни и время',
   };
 
   // Теги: «Добавить» или Enter добавляет вариант, × убирает. Набранный, но не
@@ -3777,11 +4144,13 @@
       || (option.scenario === 'bookDoctor' && !(option.source && option.source.availableResourceId));
   }
 
-  /* ---- календарь для «в выбранные даты и время» ----
-     Как на сайтах билетов: первое нажатие — первый день, второе — последний,
-     диапазон подсвечен. Над календарём быстрые кнопки, под ними дни недели
-     («пн и ср могу, вт нет» — снять «Вт»), ниже время дня кнопками с полями
-     «с … до …», которые можно поправить. */
+  /* ---- «выбрать дни и время…» ----
+     Календарь как на сайтах билетов: первое нажатие — первый день, второе —
+     последний, диапазон подсвечен, над ним быстрые кнопки. Шапка календаря
+     с днями недели нажимается: выключенный день серый, его даты зачёркнуты.
+     Под календарём кнопки времени, одно время у всех отмеченных дней, как
+     в расписании режима фокусирования на iPhone. Разное время по дням
+     открывается ссылкой, как «Настроить дни» в Экранном времени. */
   const MONTHS_GEN = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
   const MONTHS_NOM = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
   const WD_TITLES = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
@@ -3803,14 +4172,17 @@
     return '';
   }
   const partialWeekdays = (form) => Array.isArray(form.weekdays) && form.weekdays.length > 0 && form.weekdays.length < 7;
-  function timeText(x, y) {
-    if (x && y) return x > y ? `после ${x} или до ${y}` : `${x}–${y}`;
-    if (x) return 'после ' + x;
-    if (y) return 'до ' + y;
-    return '';
-  }
+  // Текст пункта «когда» для своих дней и часов: «28 сентября – 11 октября:
+  // пн до 11:00; ср после 18:00» или «2 недели, по будням, до 11:00».
   function customWhenText(form) {
-    const parts = [rangeText(form.dateFrom, form.dateTo), partialWeekdays(form) ? ui.weekdaysText(form.weekdays) : '', timeText(form.timeFrom, form.timeTo)];
+    const n = ui.normalizeForm({ ...form, whenPreset: 'custom' });
+    const range = rangeText(form.dateFrom, form.dateTo);
+    if (n.dayTimes) {
+      const days = ui.dayTimesText(n.dayTimes, form.weekdays);
+      return range ? range + ': ' + days : days;
+    }
+    const single = form.dateFrom && form.dateFrom === form.dateTo;
+    const parts = [range, partialWeekdays(form) && !single ? ui.weekdaysText(form.weekdays) : '', ui.timeText(n.timeFrom, n.timeTo)];
     return parts.filter(Boolean).join(', ') || WHEN_PRESETS.custom;
   }
 
@@ -3821,8 +4193,10 @@
     const month = form.calMonth ? dparse(form.calMonth + '-01') : (form.dateFrom ? dparse(form.dateFrom) : today);
     const first = new Date(month.getFullYear(), month.getMonth(), 1);
     const monthKey = (d) => d.getFullYear() + '-' + pad2(d.getMonth() + 1);
-    const wd = partialWeekdays(form) ? form.weekdays.map(Number) : [0, 1, 2, 3, 4, 5, 6];
+    const rows = ui.dayRows(form);
+    const wd = rows.map((r, i) => (r.on ? i : -1)).filter((i) => i >= 0);
     const from = form.dateFrom || ''; const to = form.dateTo || '';
+    const pending = !!(form.calPending && from);
     const nextMon = dadd(today, 7 - dow(today));
     const presets = [
       ['Сегодня', today, today], ['Завтра', dadd(today, 1), dadd(today, 1)],
@@ -3830,18 +4204,13 @@
       ['2 недели', today, dadd(today, 13)],
     ];
     const out = [];
+
     out.push(h('div', { class: 'esh-chips' }, presets.map(([label, a, b]) => h('button', {
-      type: 'button', class: 'esh-chip' + (from === dkey(a) && to === dkey(b) ? ' on' : ''), text: label,
-      onclick: () => update({ dateFrom: dkey(a), dateTo: dkey(b), calMonth: monthKey(a) }),
-    }))));
-    out.push(h('div', { class: 'esh-sublabel', text: 'В какие дни недели можно' }));
-    out.push(h('div', { class: 'esh-wd' }, WD_TITLES.map((title, i) => h('button', {
-      type: 'button', class: wd.includes(i) ? 'on' : '', text: title, 'aria-pressed': String(wd.includes(i)),
-      onclick: () => {
-        const next = wd.includes(i) ? wd.filter((x) => x !== i) : [...wd, i].sort((x, y) => x - y);
-        if (!next.length) return; // хотя бы один день остаётся
-        update({ weekdays: next.length === 7 ? null : next });
-      },
+      type: 'button', class: 'esh-chip' + (!pending && from === dkey(a) && to === dkey(b) ? ' on' : ''), text: label,
+      // Нажатая кнопка отжимается повторным нажатием: снова любые даты.
+      onclick: () => (!pending && from === dkey(a) && to === dkey(b)
+        ? update({ dateFrom: '', dateTo: '', calPending: false })
+        : update({ dateFrom: dkey(a), dateTo: dkey(b), calMonth: monthKey(a), calPending: false })),
     }))));
     const prevDisabled = monthKey(first) <= monthKey(today);
     out.push(h('div', { class: 'esh-mhead' }, [
@@ -3851,46 +4220,125 @@
       h('button', { type: 'button', text: '›', 'aria-label': 'Следующий месяц',
         onclick: () => update({ calMonth: monthKey(new Date(first.getFullYear(), first.getMonth() + 1, 1)) }) }),
     ]));
-    const cells = WD_TITLES.map((t) => h('span', { class: 'h', text: t }));
+    // Шапка календаря и есть выбор дней недели. Флажок под днём недели
+    // знаком всем: снятый день серый, его даты зачёркнуты. Последний
+    // отмеченный день не снимается.
+    const cells = WD_TITLES.map((t, i) => {
+      const on = wd.includes(i);
+      return h('label', { class: 'wd' + (on ? '' : ' off'), title: on ? 'Не искать в этот день недели' : 'Искать и в этот день недели' }, [
+        h('span', { text: t }),
+        h('input', {
+          type: 'checkbox', checked: on, 'aria-label': t,
+          onchange: (e) => {
+            const next = on ? wd.filter((x) => x !== i) : [...wd, i].sort((x, y) => x - y);
+            if (!next.length) { e.target.checked = true; return; }
+            update({ weekdays: next.length === 7 ? null : next });
+          },
+        }),
+      ]);
+    });
     for (let i = 0; i < dow(first); i++) cells.push(h('span', {}));
+    // Даты как на сайтах билетов: первое нажатие выбирает день, второе
+    // продлевает его до диапазона. Пока ждём второе, наведение мышью
+    // подсвечивает будущий диапазон.
+    const dayButtons = [];
     for (let d = first; d.getMonth() === first.getMonth(); d = dadd(d, 1)) {
       const k = dkey(d);
       const off = k < todayKey || (deadline && k > deadline);
       const last = to || from;
       let cls = '';
-      if (from && k >= from && k <= last) cls = !wd.includes(dow(d)) ? 'skip' : (k === from || k === last ? 'edge' : 'in');
+      if (from && k >= from && k <= last) cls = from === last ? 'edge' : !wd.includes(dow(d)) ? 'skip' : (k === from || k === last ? 'edge' : 'in');
+      else if (!off && !wd.includes(dow(d))) cls = 'skip';
       if (k === todayKey) cls += ' today';
-      cells.push(h('button', {
-        type: 'button', class: cls.trim(), text: String(d.getDate()), disabled: off,
+      const btn = h('button', {
+        type: 'button', class: cls.trim(), text: String(d.getDate()), disabled: off, 'data-k': k,
         onclick: () => {
-          if (!from || to) update({ dateFrom: k, dateTo: '' });
-          else if (k < from) update({ dateFrom: k });
-          else update({ dateTo: k });
+          if (pending && k < from) update({ dateFrom: k, dateTo: from, calPending: false });
+          else if (pending) update({ dateTo: k, calPending: false });
+          else update({ dateFrom: k, dateTo: k, calPending: true });
         },
-      }));
+      });
+      dayButtons.push(btn);
+      cells.push(btn);
     }
-    out.push(h('div', { class: 'esh-cal' }, cells));
-    let sum;
-    if (!from) sum = 'Нажмите на первый день или на кнопку выше. Можно и без дат: только дни недели или время.';
-    else if (!to) sum = 'Теперь нажмите на последний день. Один день: нажмите на него ещё раз.';
-    else {
-      let n = 0;
-      for (let d = dparse(from); dkey(d) <= to; d = dadd(d, 1)) if (wd.includes(dow(d))) n++;
-      sum = 'Итого: ' + n + ' ' + (n % 100 > 10 && n % 100 < 20 ? 'дней' : n % 10 === 1 ? 'день' : n % 10 >= 2 && n % 10 <= 4 ? 'дня' : 'дней');
+    const preview = (k) => {
+      for (const b of dayButtons) {
+        const x = b.getAttribute('data-k');
+        const lo = k < from ? k : from; const hi = k < from ? from : k;
+        b.classList.toggle('pre', !!(k && x !== from && x >= lo && x <= hi));
+      }
+    };
+    out.push(h('div', {
+      class: 'esh-cal',
+      onmouseover: pending ? (e) => { const k = e.target && e.target.getAttribute && e.target.getAttribute('data-k'); if (k) preview(k); } : null,
+      onmouseleave: pending ? () => preview('') : null,
+    }, cells));
+    if (from) {
+      out.push(h('div', { class: 'esh-sum' }, [h('button', { type: 'button', class: 'esh-link', text: 'сбросить даты',
+        onclick: () => update({ dateFrom: '', dateTo: '', calPending: false }) })]));
+      if (option.current) out.push(h('p', { class: 'esh-note', text: 'Перенесу в эти дни, даже если они позже текущей записи.' }));
     }
-    out.push(h('div', { class: 'esh-sum' }, [
-      h('span', { text: sum }),
-      from ? h('button', { type: 'button', class: 'esh-link', text: 'сбросить даты', onclick: () => update({ dateFrom: '', dateTo: '' }) }) : null,
+
+    const tsec = h('div', { class: 'esh-tsec' });
+    out.push(tsec);
+    if (form.dayTimes) {
+      // Разное время в разные дни: у каждого отмеченного дня «с» и «до».
+      // Время пишем сразу у всех семи дней, чтобы снятый и возвращённый
+      // день сохранил своё. Строки берём из формы в момент правки: поля
+      // меняют её без перерисовки, и rows этого рисования уже могли устареть.
+      const allTimes = (patchDay, patch) => {
+        const dt = {};
+        ui.dayRows(form).forEach((r, i) => { dt[String(i)] = i === patchDay ? { from: r.from, to: r.to, ...patch } : { from: r.from, to: r.to }; });
+        return dt;
+      };
+      const tinput = (i, key, label) => h('input', {
+        type: 'time', value: rows[i][key] || '', 'aria-label': WD_TITLES[i] + ', ' + label,
+        onchange: (e) => quiet({ dayTimes: allTimes(i, { [key]: e.target.value }) }),
+      });
+      tsec.appendChild(h('div', { class: 'esh-days' }, wd.map((i) => h('div', { class: 'esh-day' }, [
+        h('b', { text: WD_TITLES[i] }),
+        h('div', { class: 'esh-range' }, [tinput(i, 'from', 'с'), h('span', { text: '–' }), tinput(i, 'to', 'до')]),
+      ]))));
+      tsec.appendChild(h('div', { class: 'esh-sum' }, [h('button', {
+        type: 'button', class: 'esh-link', text: 'одно время для всех дней',
+        // Общим становится время верхнего дня.
+        onclick: () => {
+          const r = ui.dayRows(form)[wd[0]];
+          update({ dayTimes: null, timeFrom: r.from, timeTo: r.to, timeChip: null });
+        },
+      })]));
+      return out;
+    }
+    // Одно время у всех отмеченных дней. На кнопке сразу видно, что она
+    // значит: «утром» и под ним «до 12:00».
+    const chip = ui.timeChipOf(form);
+    const tchip = (val, label, sub, onclick) => h('button', {
+      type: 'button', class: 'esh-chip esh-tchip' + (chip === val ? ' on' : ''), onclick,
+    }, [h('span', { text: label }), h('small', { text: sub })]);
+    tsec.appendChild(h('div', { class: 'esh-chips' }, [
+      ...ui.TIME_CHIPS.map(([val, label, a, b]) => tchip(val, label, ui.timeText(a, b) || 'весь день',
+        () => update({ timeFrom: a, timeTo: b, timeChip: null }))),
+      tchip('own', 'своё', 'с … до …', () => {
+        if (chip !== 'own') update({ timeChip: 'own', timeFrom: form.timeFrom || '08:00', timeTo: form.timeTo || '20:00' });
+      }),
     ]));
-    const TIMES = [['любое', '', ''], ['утром', '', '12:00'], ['днём', '12:00', '18:00'], ['вечером', '18:00', '']];
-    out.push(h('div', { class: 'esh-sublabel', text: 'Время дня' }));
-    out.push(h('div', { class: 'esh-chips' }, TIMES.map(([label, x, y]) => h('button', {
-      type: 'button', class: 'esh-chip' + ((form.timeFrom || '') === x && (form.timeTo || '') === y ? ' on' : ''), text: label,
-      onclick: () => update({ timeFrom: x, timeTo: y }),
-    }))));
-    const tinput = (key) => h('input', { type: 'time', value: form[key] || '', onchange: (e) => quiet({ [key]: e.target.value }) });
-    out.push(h('div', { class: 'esh-range' }, [h('span', { text: 'с' }), tinput('timeFrom'), h('span', { text: 'до' }), tinput('timeTo')]));
-    out.push(h('p', { class: 'esh-note', text: 'Время можно поправить, например «до 11:00».' + (option.current ? ' С датами перенесу в эти дни, даже если они позже текущей записи.' : '') }));
+    if (chip === 'own') {
+      const own = (key, label) => h('input', {
+        type: 'time', value: form[key] || '', 'aria-label': label,
+        onchange: (e) => quiet({ [key]: e.target.value, timeChip: 'own' }),
+      });
+      tsec.appendChild(h('div', { class: 'esh-range' }, [h('span', { text: 'с' }), own('timeFrom', 'с'), h('span', { text: 'до' }), own('timeTo', 'до')]));
+    }
+    tsec.appendChild(h('div', { class: 'esh-sum' }, [h('button', {
+      type: 'button', class: 'esh-link', text: 'разное время в разные дни',
+      // В каждый день сразу ставим выбранное время: поправить нужно только
+      // отличающиеся дни.
+      onclick: () => {
+        const dt = {};
+        for (let i = 0; i < 7; i++) dt[String(i)] = { from: form.timeFrom || '', to: form.timeTo || '' };
+        update({ dayTimes: dt, timeChip: null });
+      },
+    })]));
     return out;
   }
   const joinList = (any, none, empty) => {
@@ -3899,9 +4347,154 @@
     return [a, n].filter(Boolean).join(', ') || empty;
   };
 
+  /* ---- «где»: выбрать из списка… ----
+     Список адресов грузим один раз на направление, пока открыт мастер.
+     Он живёт в wizard, а не в форме: форма сохраняется вместе с поиском,
+     а список ЕМИАС там не нужен. */
+  const normAddr = (a) => String(a || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/ё/g, 'е');
+  function loadAddresses(option, form, force) {
+    const cur = wizard.addrLists[option.id];
+    if (cur && (cur.state === 'loading' || !force)) return;
+    wizard.addrLists[option.id] = { state: 'loading' };
+    // Список берём на весь срок поиска, без своих дат: даты можно поменять
+    // позже, а адреса от них почти не зависят.
+    Promise.resolve()
+      .then(() => core.addresses(ui.buildTarget(option, ui.normalizeForm({ ...form, whenPreset: 'asap', where: 'any' }))))
+      .then((r) => {
+        const items = (r && r.items) || [];
+        wizard.addrLists[option.id] = { state: 'ok', items, partial: !!(r && r.partial) };
+        // Фильтр «Подходят / Кроме» из прошлых версий → галочки у подходящих.
+        const f = wizard.forms[option.id];
+        if (f && f.where === 'pick' && !(f.addrPick || []).length) {
+          f.addrPick = ui.pickFromTags(items.map((x) => x.address),
+            [...(f.addrAny || []), f.addrAnyDraft], [...(f.addrNone || []), f.addrNoneDraft], EmiasAddressMatches);
+        }
+      }, (e) => {
+        wizard.addrLists[option.id] = { state: 'error', error: (e && e.message) || 'ЕМИАС не отдал список кабинетов' };
+      })
+      .then(() => {
+        if (panelMode === 'wizard' && wizard.step === 2 && isSelected(option)) keepScroll(() => renderStep2(wizard.selected));
+      });
+  }
+
+  function addressPanel(option, form, update) {
+    const st = wizard.addrLists[option.id];
+    if (!st || st.state === 'loading') return [h('p', { class: 'esh-note', text: 'Загружаю адреса из ЕМИАС…' })];
+    if (st.state === 'error') {
+      return [
+        h('p', { class: 'esh-warn', text: 'Адреса не загрузились: ' + st.error }),
+        h('div', { class: 'esh-btns' }, [h('button', { type: 'button', class: 'esh-btn', text: 'Повторить',
+          onclick: () => { loadAddresses(option, form, true); keepScroll(() => renderStep2(wizard.selected)); } })]),
+      ];
+    }
+    const picked = form.addrPick || [];
+    const isOn = (a) => picked.some((x) => normAddr(x) === normAddr(a));
+    // Отмеченный раньше адрес, которого сейчас нет в списке, не теряем.
+    const items = [...st.items];
+    for (const a of picked) if (!items.some((x) => normAddr(x.address) === normAddr(a))) items.push({ address: a, name: '', missing: true });
+    if (!items.length) {
+      return [h('p', { class: 'esh-note', text: 'Сейчас ЕМИАС не показывает ни одного адреса. Выберите «в любой поликлинике»: охотник подождёт, пока появятся окошки.' })];
+    }
+    const all = items.every((x) => isOn(x.address));
+    const set = (list) => update({ addrPick: list });
+    const count = items.filter((x) => isOn(x.address)).length;
+    return [
+      h('div', { class: 'esh-addr-head' }, [
+        h('span', { text: option.current ? 'Куда ЕМИАС предлагает перенести запись' : 'Где ЕМИАС принимает по этому направлению' }),
+        h('button', { type: 'button', class: 'esh-link', text: all ? 'снять все' : 'отметить все', onclick: () => set(all ? [] : items.map((x) => x.address)) }),
+      ]),
+      h('div', {}, items.map((x) => h('label', { class: 'esh-addr' }, [
+        h('input', { type: 'checkbox', checked: isOn(x.address),
+          onchange: (e) => set(e.target.checked ? [...picked, x.address] : picked.filter((a) => normAddr(a) !== normAddr(x.address))) }),
+        h('span', {}, [
+          h('span', { class: 'a', text: x.address }),
+          x.missing ? h('span', { class: 'n', text: 'сейчас его нет в списке ЕМИАС' }) : x.name ? h('span', { class: 'n', text: x.name }) : null,
+        ]),
+      ]))),
+      h('p', { class: 'esh-note', text: `Выбрано ${count} из ${items.length}. Окошки по другим адресам охотник пропустит.` }),
+      st.partial ? h('div', { class: 'esh-sum' }, [
+        h('span', { text: 'ЕМИАС попросил паузу, и часть адресов не загрузилась.' }),
+        h('button', { type: 'button', class: 'esh-link', text: 'загрузить ещё раз', onclick: () => { loadAddresses(option, form, true); keepScroll(() => renderStep2(wizard.selected)); } }),
+      ]) : null,
+    ];
+  }
+
+  /* ---- «врач»: выбрать из списка… ----
+     Как с адресами: список грузим один раз на пункт, пока открыт мастер.
+     В нём и врачи, к которым сейчас записаться нельзя: их тоже можно
+     отметить, охотник подождёт, пока у них появятся окошки. */
+  const sameDoctor = (a, b) => (a.id != null && b.id != null && String(a.id) === String(b.id))
+    || (a.id == null || b.id == null ? normAddr(a.name) === normAddr(b.name) : false);
+  function loadDoctors(option, form, force) {
+    const cur = wizard.docLists[option.id];
+    if (cur && (cur.state === 'loading' || !force)) return;
+    wizard.docLists[option.id] = { state: 'loading' };
+    Promise.resolve()
+      .then(() => core.doctors(ui.buildTarget(option, ui.normalizeForm({ ...form, whenPreset: 'asap', where: 'any', doctor: 'any' }))))
+      .then((r) => {
+        const items = (r && r.items) || [];
+        wizard.docLists[option.id] = { state: 'ok', items };
+        // Фамилии «Подходят / Кроме» из прошлых версий → галочки у подходящих.
+        const f = wizard.forms[option.id];
+        if (f && f.doctor === 'pick' && !(f.docPick || []).length) {
+          const names = ui.pickFromTags(items.map((x) => x.name),
+            [...(f.docAny || []), f.docAnyDraft], [...(f.docNone || []), f.docNoneDraft], EmiasAddressMatches);
+          f.docPick = items.filter((x) => names.includes(x.name)).map((x) => ({ id: x.id, name: x.name }));
+        }
+      }, (e) => {
+        wizard.docLists[option.id] = { state: 'error', error: (e && e.message) || 'ЕМИАС не отдал список врачей' };
+      })
+      .then(() => {
+        if (panelMode === 'wizard' && wizard.step === 2 && isSelected(option)) keepScroll(() => renderStep2(wizard.selected));
+      });
+  }
+
+  function doctorPanel(option, form, update) {
+    const st = wizard.docLists[option.id];
+    if (!st || st.state === 'loading') return [h('p', { class: 'esh-note', text: 'Загружаю врачей из ЕМИАС…' })];
+    if (st.state === 'error') {
+      return [
+        h('p', { class: 'esh-warn', text: 'Список врачей не загрузился: ' + st.error }),
+        h('div', { class: 'esh-btns' }, [h('button', { type: 'button', class: 'esh-btn', text: 'Повторить',
+          onclick: () => { loadDoctors(option, form, true); keepScroll(() => renderStep2(wizard.selected)); } })]),
+      ];
+    }
+    const picked = form.docPick || [];
+    const isOn = (d) => picked.some((x) => sameDoctor(x, d));
+    // Отмеченный раньше врач, которого сейчас нет в списке, не теряем.
+    const items = [...st.items];
+    for (const d of picked) if (!items.some((x) => sameDoctor(x, d))) items.push({ ...d, missing: true });
+    if (!items.length) {
+      return [h('p', { class: 'esh-note', text: 'Сейчас ЕМИАС не показывает ни одного врача. Выберите «к любому врачу»: охотник подождёт, пока появятся окошки.' })];
+    }
+    const all = items.every(isOn);
+    // Порядок как в списке: так же их и называет строка «врач».
+    const order = (d) => items.findIndex((x) => sameDoctor(x, d));
+    const set = (list) => update({ docPick: [...list].sort((a, b) => order(a) - order(b))
+      .map((d) => ({ id: d.id != null ? String(d.id) : null, name: d.name })) });
+    const count = items.filter(isOn).length;
+    return [
+      h('div', { class: 'esh-addr-head' }, [
+        h('span', { text: option.current ? 'К кому ЕМИАС предлагает перенести запись' : 'Врачи, которых показывает ЕМИАС' }),
+        h('button', { type: 'button', class: 'esh-link', text: all ? 'снять всех' : 'отметить всех', onclick: () => set(all ? [] : items) }),
+      ]),
+      h('div', {}, items.map((d) => h('label', { class: 'esh-addr' }, [
+        h('input', { type: 'checkbox', checked: isOn(d),
+          onchange: (e) => set(e.target.checked ? [...picked, d] : picked.filter((x) => !sameDoctor(x, d))) }),
+        h('span', {}, [
+          h('span', { class: 'a', text: d.name }),
+          d.missing ? h('span', { class: 'n', text: 'сейчас его нет в списке ЕМИАС' })
+            : (d.address || d.place) ? h('span', { class: 'n', text: d.address || d.place }) : null,
+          !d.missing && !d.open ? h('span', { class: 'n closed', text: 'сейчас записаться нельзя' }) : null,
+        ]),
+      ]))),
+      h('p', { class: 'esh-note', text: `Выбрано ${count} из ${items.length}. Окошки к другим врачам охотник пропустит. Если у отмеченного врача окошек нет, он подождёт.` }),
+    ];
+  }
+
   function renderTargetCard(option) {
     const form = ensureForm(option);
-    const update = (patch) => { Object.assign(form, patch); renderStep2(wizard.selected); };
+    const update = (patch) => { Object.assign(form, patch); keepScroll(() => renderStep2(wizard.selected)); };
     // Поля ввода (даты, время, текст) меняют форму без перерисовки шага.
     // Браузер шлёт change у поля даты уже на первой цифре года («0002»), и
     // перерисовка подставляла этот год в новое поле и уводила курсор, так что
@@ -3914,11 +4507,17 @@
     // Пункт фразы: подчёркнутое слово; открытый пункт показывает под строкой
     // варианты (галочка у выбранного) и, если нужно, свои поля.
     const lines = h('div', { class: 'esh-lines' });
+    // Пункт — строчный span с ролью кнопки, а не <button>: кнопка не
+    // переносится по словам, и запятая после длинного пункта уезжала на
+    // новую строку.
     const item = (key, before, text, after, options, current, pick, extra) => {
       const open = form.open === key;
+      const toggle = () => update({ open: open ? null : key });
       lines.appendChild(h('div', { class: 'esh-line' }, [
         before,
-        h('button', { type: 'button', class: 'esh-slot' + (open ? ' open' : ''), text, onclick: () => update({ open: open ? null : key }) }),
+        h('span', { role: 'button', tabindex: '0', 'aria-expanded': String(open), class: 'esh-slot' + (open ? ' open' : ''), text,
+          onclick: toggle,
+          onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } } }),
         after,
       ]));
       if (!open) return;
@@ -3936,58 +4535,57 @@
 
     // когда
     const preset = form.whenPreset || 'asap';
+    // «Только утром», «только вечером» и «до или после работы» ушли в часы
+    // по дням: там то же самое одной строкой «до 12:00» у всех дней.
     const whenOpts = [
       ['asap', option.current ? 'раньше, чем сейчас' : 'как можно раньше'],
       ...(option.current ? [['sameDay', WHEN_PRESETS.sameDay]] : []),
-      ['morning', 'только утром'], ['evening', 'только вечером'],
-      ['work', 'до или после работы'], ['custom', 'в выбранные даты и время…'],
+      ['custom', 'выбрать дни и время…'],
     ];
-    // Утро, вечер и «до или после работы» по умолчанию готовые (до 12:00,
-    // после 18:00), но границу можно поправить прямо в открытом пункте.
-    const tbound = (key, def) => h('input', { type: 'time', value: form[key] || def, onchange: (e) => quiet({ [key]: e.target.value }) });
-    const bound = (...parts) => h('div', { class: 'esh-range' }, parts.map((p) => (typeof p === 'string' ? h('span', { text: p }) : p)));
     const whenText = preset === 'custom' ? customWhenText(form)
       : preset === 'asap' && option.current ? 'раньше, чем сейчас'
-      : preset === 'morning' ? `утром, до ${form.morningTo || '12:00'}`
-      : preset === 'evening' ? `вечером, после ${form.eveningFrom || '18:00'}`
-      : preset === 'work' ? `до ${form.workTo || '09:00'} или после ${form.workFrom || '18:00'}`
-      : WHEN_PRESETS[preset];
-    const whenExtra = preset === 'custom' ? datePanel(form, option, update, quiet)
-      : preset === 'morning' ? [bound('до', tbound('morningTo', '12:00'))]
-      : preset === 'evening' ? [bound('после', tbound('eveningFrom', '18:00'))]
-      : preset === 'work' ? [bound('до', tbound('workTo', '09:00'), 'или после', tbound('workFrom', '18:00'))]
-      : null;
+      : WHEN_PRESETS[preset] || WHEN_PRESETS.asap;
     item('when', null, whenText, ',', whenOpts, preset,
-      (v) => update({ whenPreset: v, open: ['custom', 'morning', 'evening', 'work'].includes(v) ? 'when' : null }),
-      whenExtra);
+      (v) => update({ whenPreset: v, open: v === 'custom' ? 'when' : null }),
+      preset === 'custom' ? datePanel(form, option, update, quiet) : null);
 
     // где
+    // Адрес выбирают галочками из того, что отдал ЕМИАС: вписывать свой
+    // смысла нет, другого адреса ЕМИАС всё равно не предложит. Фильтр
+    // «Подходят / Кроме» из прошлых версий остаётся отдельным пунктом, пока
+    // его не заменят.
     const where = form.where === 'contains' ? 'list' : form.where;
+    const oldFilter = 'адрес: ' + joinList(form.addrAny, form.addrNone, 'любой');
     const whereOpts = [
       ...(option.address ? [['sameCampus', 'в этом же здании']] : []),
-      ['any', 'в любой поликлинике'], ['list', 'по выбранным адресам…'],
+      ['any', 'в любой поликлинике'], ['pick', 'выбрать из списка…'],
+      ...(where === 'list' ? [['list', oldFilter]] : []),
     ];
-    const whereText = where === 'sameCampus' ? 'в этом же здании' : where === 'list'
-      ? 'адрес: ' + joinList(form.addrAny, form.addrNone, 'выберите') : 'в любой поликлинике';
+    const whereText = where === 'sameCampus' ? 'в этом же здании'
+      : where === 'list' ? oldFilter
+      : where === 'pick' ? ui.addressInText(form.addrPick)
+      : 'в любой поликлинике';
+    if (form.open === 'where' && where === 'pick') loadAddresses(option, form);
     item('where', null, whereText, ',', whereOpts, where,
-      (v) => update({ where: v, open: v === 'list' ? 'where' : null }),
-      where === 'list' ? [
-        tagsField('Подходят', form, 'addrAny', 'addrAnyDraft', 'any', 'например: Знамя труда', update, quiet),
-        tagsField('Кроме', form, 'addrNone', 'addrNoneDraft', 'none', 'например: Шишкин лес', update, quiet),
-        h('p', { class: 'esh-note', text: 'Хватит части адреса: улицы, посёлка или номера дома.' }),
-      ] : null);
+      (v) => update({ where: v, open: v === 'pick' ? 'where' : null }),
+      where === 'pick' ? addressPanel(option, form, update) : null);
 
     // врач
+    // Врача тоже выбирают галочками из списка ЕМИАС. Фамилии, вписанные
+    // в прошлых версиях, остаются отдельным пунктом, пока их не заменят.
     if (doctorChoice(option)) {
-      const doctor = form.doctor === 'byName' ? 'byName' : 'any';
-      item('doctor', null, doctor === 'byName' ? 'врач: ' + joinList(form.docAny, form.docNone, 'выберите') : 'к любому врачу', ',',
-        [['any', 'к любому врачу'], ['byName', 'к выбранному врачу…']], doctor,
-        (v) => update({ doctor: v, open: v === 'byName' ? 'doctor' : null }),
-        doctor === 'byName' ? [
-          tagsField('Подходят', form, 'docAny', 'docAnyDraft', 'any', 'например: Иванова', update, quiet),
-          tagsField('Кроме', form, 'docNone', 'docNoneDraft', 'none', 'например: Петров', update, quiet),
-          h('p', { class: 'esh-note', text: 'Если у врача сейчас нет свободных окошек, охотник подождёт, пока они появятся.' }),
-        ] : null);
+      const doctor = form.doctor === 'byName' || form.doctor === 'pick' ? form.doctor : 'any';
+      const oldDoc = 'врач: ' + joinList(form.docAny, form.docNone, 'выберите');
+      const doctorOpts = [['any', 'к любому врачу'], ['pick', 'выбрать из списка…'], ...(doctor === 'byName' ? [['byName', oldDoc]] : [])];
+      const doctorText = doctor === 'pick' ? ui.doctorInText(form.docPick) : doctor === 'byName' ? oldDoc : 'к любому врачу';
+      if (form.open === 'doctor' && doctor === 'pick') loadDoctors(option, form);
+      item('doctor', null, doctorText, ',', doctorOpts, doctor,
+        (v) => update({ doctor: v, open: v === 'pick' ? 'doctor' : null }),
+        doctor === 'pick' ? doctorPanel(option, form, update)
+          : doctor === 'byName' ? [
+            tagsField('Подходят', form, 'docAny', 'docAnyDraft', 'any', 'например: Иванова', update, quiet),
+            tagsField('Кроме', form, 'docNone', 'docNoneDraft', 'none', 'например: Петров', update, quiet),
+          ] : null);
     }
 
     // цель визита
@@ -4010,16 +4608,26 @@
     }
 
     // как записывать и что потом
-    item('mode', 'найду окошко и ', form.mode === 'confirm' ? 'сначала спрошу вас' : 'запишу сразу', ',',
-      [['auto', 'запишу сразу'], ['confirm', 'сначала спрошу вас']], form.mode, (v) => update({ mode: v, open: null }));
     const after = form.afterBooking === 'improve' ? 'improve' : 'stop';
-    item('after', 'потом ', after === 'improve' ? 'буду искать ещё раньше' : 'остановлюсь', '.',
-      [['stop', 'остановлюсь'], ['improve', 'буду искать ещё раньше и перенесу']], after, (v) => update({ afterBooking: v, open: null }));
+    const notifyOnly = option.scenario === 'bookSpeciality';
+    if (notifyOnly) {
+      // Без направления записывается сам человек: выбирать тут нечего.
+      lines.appendChild(h('div', { class: 'esh-line' }, ['найду окошко и сообщу вам,']));
+      item('after', 'когда запишетесь, ', after === 'improve' ? 'буду искать ещё раньше' : 'остановлюсь', '.',
+        [['stop', 'остановлюсь'], ['improve', 'буду искать ещё раньше и перенесу']], after, (v) => update({ afterBooking: v, open: null }));
+    } else {
+      item('mode', 'найду окошко и ', form.mode === 'confirm' ? 'сначала спрошу вас' : 'запишу сразу', ',',
+        [['auto', 'запишу сразу'], ['confirm', 'сначала спрошу вас']], form.mode, (v) => update({ mode: v, open: null }));
+      item('after', 'потом ', after === 'improve' ? 'буду искать ещё раньше' : 'остановлюсь', '.',
+        [['stop', 'остановлюсь'], ['improve', 'буду искать ещё раньше и перенесу']], after, (v) => update({ afterBooking: v, open: null }));
+    }
 
     card.appendChild(lines);
-    card.appendChild(h('p', { class: 'esh-note esh-lines-note', text: form.mode === 'confirm'
-      ? 'Вопрос появится в этой вкладке: охотник пискнет, замигает заголовком вкладки и покажет уведомление браузера. На ответ будет 60 секунд.'
-      : 'О свежей записи уведомление придёт как обычно: в самом приложении ЕМИАС и на электронную почту.' }));
+    card.appendChild(h('p', { class: 'esh-note esh-lines-note', text: notifyOnly
+      ? 'Когда найдётся окошко, охотник пискнет, замигает заголовком вкладки и покажет уведомление браузера. Запишитесь на сайте ЕМИАС сами: перед записью он спросит о самочувствии. Вашу запись охотник увидит на следующей проверке.'
+      : form.mode === 'confirm'
+        ? 'Вопрос появится в этой вкладке: охотник пискнет, замигает заголовком вкладки и покажет уведомление браузера. На ответ будет 60 секунд.'
+        : 'О свежей записи уведомление придёт как обычно: в самом приложении ЕМИАС и на электронную почту.' }));
 
     const errorEl = h('p', { class: 'esh-warn', text: error || '', hidden: !error });
     errorEl.dataset.optionId = option.id;
@@ -4030,7 +4638,8 @@
   function stepTwoError(option, form) {
     if (option.scenario === 'bookSpeciality' && option.purposesError) return option.purposesError;
     if (form.whenPreset === 'custom' || (!form.whenPreset && form.when === 'range')) {
-      if (!form.dateFrom && !form.dateTo && !form.timeFrom && !form.timeTo && !partialWeekdays(form)) return 'выберите даты, дни недели или время';
+      const n = ui.normalizeForm({ ...form, whenPreset: 'custom' });
+      if (!form.dateFrom && !form.dateTo && !n.timeFrom && !n.timeTo && !n.dayTimes && !partialWeekdays(form)) return 'выберите даты, дни или время';
       if (form.dateFrom && form.dateTo && form.dateFrom > form.dateTo) return 'дата «с» позже даты «по»';
     }
     const has = (list, draft) => (list || []).length > 0 || !!ui.cleanTag(draft || '');
@@ -4038,6 +4647,8 @@
       && !has(form.docAny, form.docAnyDraft) && !has(form.docNone, form.docNoneDraft)) return 'укажите фамилию врача';
     if ((form.where === 'list' || form.where === 'contains')
       && !has(form.addrAny, form.addrAnyDraft) && !has(form.addrNone, form.addrNoneDraft)) return 'укажите адрес';
+    if (form.where === 'pick' && !(form.addrPick || []).length) return 'отметьте хотя бы один адрес';
+    if (form.doctor === 'pick' && doctorChoice(option) && !(form.docPick || []).length) return 'отметьте хотя бы одного врача';
     return null;
   }
 
@@ -4312,6 +4923,7 @@
   // делают (answer() на остановленном раннере просто отклонится).
   function clearAllConfirmCards() {
     for (const targetId of Object.keys(pendingConfirms)) removeConfirmCard(targetId);
+    for (const targetId of Object.keys(slotNotices)) removeSlotNotice(targetId);
     // Task 12c minor: карточка «записать не удалось» уже не в
     // pendingConfirms (answerConfirm удаляет её оттуда сразу после ответа),
     // но сам узел ещё несколько секунд на экране — без этого списка она
@@ -4337,6 +4949,31 @@
     pendingConfirms[targetId] = { payload, expiresAt: payload.expiresAt, tickId, node: null };
     renderConfirmCard(targetId);
     startAttention();
+  }
+
+  /* ==================== «есть окошко» (mode: notify) ==================== */
+  function onSlotFound(payload) {
+    const targetId = payload.targetId;
+    const when = ui.human(payload.slot.startTime);
+    notify('ЕМИАС: есть окошко', `${payload.title}: ${when}${payload.address ? ' · ' + ui.stripCampus(payload.address) : ''}. Запишитесь на сайте сами`);
+    removeSlotNotice(targetId);
+    const place = [payload.address, payload.name].filter(Boolean).join(' · ');
+    const card = h('div', { class: 'esh-confirm' }, [
+      h('p', { text: `${payload.title}: свободно ${when}` }),
+      place ? h('p', { class: 'esh-note', text: place }) : null,
+      h('p', { class: 'esh-note', text: `Нашёл в ${hhmm(Date.now())}. Запишитесь на сайте ЕМИАС сами, пока окошко не заняли: перед записью он спросит о самочувствии. Вашу запись охотник увидит сам.` }),
+      h('div', { class: 'esh-btns' }, [h('button', { class: 'esh-btn primary', text: 'Понятно', onclick: () => removeSlotNotice(targetId) })]),
+    ]);
+    dom.confirms.appendChild(card);
+    slotNotices[targetId] = { node: card, beepUntil: Date.now() + 2 * 60000 };
+    startAttention();
+  }
+
+  function removeSlotNotice(targetId) {
+    const n = slotNotices[targetId];
+    if (!n) return;
+    if (n.node && n.node.parentNode) n.node.parentNode.removeChild(n.node);
+    delete slotNotices[targetId];
   }
 
   function removeConfirmCard(targetId) {
@@ -4636,12 +5273,14 @@
   // направлению. Сохраняем новые поля так же, как после 'booked', но без
   // уведомления «Записано»: записи в этот момент никто не делал.
   function onTargetUpdated(payload) {
+    removeSlotNotice(payload.targetId); // человек записался сам: окошко больше не нужно
     const cfg = ui.loadConfig(storage);
     const nextCfg = ui.applyBookedUpdate(cfg, payload);
     if (nextCfg !== cfg) ui.saveConfig(storage, nextCfg);
   }
 
   function onTargetDone(payload) {
+    removeSlotNotice(payload.targetId);
     pushLog({ at: Date.now(), msg: `${payload.title}: ${payload.message}` });
     const all = core.status().targets || [];
     if (!all.length || !all.every((t) => t.state === 'done' || t.state === 'stopped')) return;
@@ -4726,6 +5365,7 @@
     core.on('targetUpdated', safe(onTargetUpdated));
     core.on('targetDone', safe(onTargetDone));
     core.on('needConfirm', safe(onNeedConfirm));
+    core.on('slotFound', safe(onSlotFound));
     core.on('sessionLost', safe(onSessionLost));
     core.on('stale', safe(onStale));
     core.on('slept', safe(onSlept));

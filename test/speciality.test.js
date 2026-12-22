@@ -137,6 +137,45 @@ test('поиск без направления: фильтр по фамилии
   assert.deepEqual(r.candidates.map((c) => c.name), ['Иванова И.И.']);
 });
 
+// 0.1.10: «врач» → «выбрать из списка…». Врачи с открытой записью и те, к
+// кому сейчас записаться нельзя; онлайн и «только по направлению» не
+// показываем, без направления их всё равно не найти.
+test('doctors: список врачей из ЕМИАС, закрытые с пометкой, онлайн и по направлению не показываем', async () => {
+  const api = fakeApi([['getDoctorsInfo', ok(DOCTORS)]]);
+  const r = await createTargets({ api, filters, util }).doctors(specTarget, NOW);
+  assert.deepEqual(r.items.map((x) => [x.id, x.name, x.open]), [
+    ['1', 'Врач 1', true], ['4', 'Врач 4', true], ['6', 'Врач 6', false], ['5', 'Иванова И.И.', true],
+  ]);
+  assert.equal(r.items[0].address, ADDRESS);
+  assert.equal(api.calls.length, 1, 'расписание не запрашиваем');
+});
+
+test('doctors: ФИО из mainDoctor, врач из ветки notAvailable… закрыт, повтор по id не дублируется', async () => {
+  const payload = { doctorsInfo: [{ lpuId: 10, lpuShortName: 'ГП № 2', availableResources: [
+    { id: 7, arType: 1, mainDoctor: { lastName: 'Петров', firstName: 'Пётр', secondName: 'Петрович' }, complexResource: [room(70, ADDRESS)] },
+  ], notAvailableDoctors: [
+    { id: 8, name: 'Сидорова С.С.', arType: 1, complexResource: [room(80, ADDRESS)] },
+    { id: 7, arType: 1, mainDoctor: { lastName: 'Петров' } },
+  ] }] };
+  const api = fakeApi([['getDoctorsInfo', ok(payload)]]);
+  const r = await createTargets({ api, filters, util }).doctors(specTarget, NOW);
+  assert.deepEqual(r.items.map((x) => [x.id, x.name, x.open, x.place]), [
+    ['7', 'Петров Пётр Петрович', true, 'ГП № 2'], ['8', 'Сидорова С.С.', false, 'ГП № 2'],
+  ]);
+});
+
+test('поиск без направления: врачи из списка, по номеру врача и по ФИО', async () => {
+  const run = async (doctorIn) => {
+    const api = fakeApi([['getDoctorsInfo', ok(DOCTORS)], ['getAvailableResourceScheduleInfo', (body) => scheduleFor(body.complexResourceId)]]);
+    return createTargets({ api, filters, util }).search({ ...specTarget, doctorIn }, { now: NOW, appointments: [] });
+  };
+  assert.deepEqual((await run([{ id: '5', name: 'другое имя' }])).candidates.map((c) => c.name), ['Иванова И.И.'], 'по номеру');
+  assert.deepEqual((await run([{ id: '999', name: 'иванова  и. и.' }])).candidates.map((c) => c.name), ['Иванова И.И.'], 'номер сменился: по ФИО');
+  const none = await run([{ id: '6', name: 'Врач 6' }]);
+  assert.equal(none.candidates.length, 0);
+  assert.match(none.notes.join(' '), /Отмеченных врачей сейчас нет среди свободных, жду/);
+});
+
 test('поиск без направления: без цели визита в ЕМИАС не ходим', async () => {
   const api = fakeApi([]);
   const r = await createTargets({ api, filters, util }).search({ ...specTarget, purpose: null }, { now: NOW, appointments: [] });
@@ -234,13 +273,18 @@ test('buildTarget: цель визита по умолчанию первая, �
   assert.deepEqual(chosen.purpose, { inquiryPurposeId: 70, inquiryPurposeCode: 300, title: 'Консультация / Первичная', allowed: ['2001'], lpuTypeIds: [] });
 });
 
-test('describeTarget: запись без направления описана по-человечески', () => {
+test('describeTarget: запись без направления описана по-человечески, охотник только сообщает', () => {
   const t = ui.buildTarget(option, ui.normalizeForm({ whenPreset: 'morning', where: 'any', mode: 'confirm' }));
+  assert.equal(t.mode, 'notify', 'без направления режим всегда «сообщу», что бы ни пришло из формы');
   const text = ui.describeTarget(t);
-  assert.match(text, /^Запишу к врачу «Терапевт» без направления, /);
+  assert.match(text, /^Найду окошко к врачу «Терапевт» без направления, /);
   assert.match(text, /время до 12:00/);
   assert.match(text, /цель визита: Плохое самочувствие или боль/);
-  assert.match(text, /уточняю перед записью/);
+  assert.match(text, /сообщаю о свободном окошке, записываетесь вы/);
+  assert.match(text, /после вашей записи останавливаюсь/);
+  const improve = ui.buildTarget(option, ui.normalizeForm({ whenPreset: 'asap', where: 'any', afterBooking: 'improve' }));
+  assert.match(ui.describeTarget(improve), /после вашей записи ищу ещё раньше и переношу/);
+  assert.equal(ui.formFromTarget(improve, option, {}).mode, 'notify');
 });
 
 /* ---------- живая проверка 30.11: окошки на сайте есть, а охотник их не видел ---------- */
@@ -367,12 +411,13 @@ test('психолог: ЕМИАС отдал только врачей с за�
 
 /* ---------- живая проверка 1.12: анкета о симптомах, пауза ЕМИАС, итог прогона ---------- */
 
-test('холостой прогон: ЕМИАС просит анкету — не обещаем «записал бы», объясняем, как быть', async () => {
+test('холостой прогон: цель без направления из 0.1.9 с mode: auto тоже только сообщает, анкету не проверяем', async () => {
+  let prechecks = 0;
   const runner = createRunner({
     targets: {
       search: async () => ({ candidates: [{ ...cand, code: '602' }], rejected: [], notes: [] }),
       act: async () => ({ ok: false }),
-      precheck: async () => ({ blocked: true, message: 'ЕМИАС просит перед записью заполнить анкету о симптомах' }),
+      precheck: async () => { prechecks += 1; return { blocked: true, message: 'ЕМИАС просит перед записью заполнить анкету о симптомах' }; },
     },
     api: { post: async () => ok({ appointment: [] }), backoffUntil: () => 0 },
     session: { needsRefresh: () => false, refresh: async () => true, refreshedAt: 0 },
@@ -381,11 +426,10 @@ test('холостой прогон: ЕМИАС просит анкету — н
   });
   runner.setTargets([DISTRICT]);
   const report = await runner.dryRun();
-  assert.equal(report.items[0].would, null);
-  assert.equal(report.items[0].blocked, true);
+  assert.equal(prechecks, 0);
+  assert.equal(report.items[0].notify, true);
   const text = ui.describeDryRunItem({ ...report.items[0], title: 'Участковый врач' });
-  assert.match(text, /^Участковый врач: сам охотник записать не сможет/);
-  assert.match(text, /анкету о симптомах/);
+  assert.match(text, /^Участковый врач: сообщил бы о свободном окошке/);
 });
 
 test('precheck: спрашивает chatBot/check тем же запросом, что и запись, и ничего не бронирует', async () => {
@@ -408,4 +452,104 @@ test('пауза ЕМИАС до первого кабинета: «не усп�
 test('итог прогона без окошка и без ожидания (цель уже выполнена) не падает', () => {
   const text = ui.describeDryRunItem({ title: 'Терапевт', would: null, waiting: false, warnings: [], notes: ['к этому врачу уже есть запись на 2026-12-02 10:00'] });
   assert.match(text, /^Терапевт: искать не нужно\n  · к этому врачу уже есть запись/);
+});
+
+/* ---------- 0.1.10: без направления охотник только сообщает о свободном окошке ---------- */
+
+function notifyRunner({ appts = () => [], found = () => [{ ...cand, code: '602' }], clock }) {
+  const events = [];
+  const acts = [];
+  const prechecks = [];
+  const runner = createRunner({
+    targets: {
+      // как настоящий поиск: узнаёт личный код врача и находит окошко
+      search: async (t) => {
+        t.source = { ...t.source, doctorSpecialityIds: ['602'] };
+        return { candidates: found(), rejected: [], notes: [] };
+      },
+      act: async () => { acts.push(1); return { ok: true, verified: true, message: 'Готово' }; },
+      precheck: async () => { prechecks.push(1); return { blocked: true, message: 'анкета' }; },
+    },
+    api: { post: async () => ok({ appointment: appts() }), backoffUntil: () => 0 },
+    session: { needsRefresh: () => false, refresh: async () => true, refreshedAt: 0 },
+    timer: { schedule: () => {}, cancel: () => {} }, now: () => clock.now,
+    emit: (type, payload) => events.push({ type, payload }),
+    config: { slowMs: 30000, minIntervalMs: 30000, refreshAt: 0.6, sleepFactor: 3, staleFactor: 3 },
+  });
+  return { runner, events, acts, prechecks };
+}
+
+test('режим «сообщу»: холостой прогон обещает сообщить, анкету заранее не проверяет', async () => {
+  const clock = { now: NOW };
+  const { runner, prechecks } = notifyRunner({ clock });
+  runner.setTargets([{ ...DISTRICT, mode: 'notify' }]);
+  const report = await runner.dryRun();
+  assert.equal(prechecks.length, 0);
+  assert.equal(report.items[0].notify, true);
+  assert.equal(report.items[0].blocked, undefined);
+  const text = ui.describeDryRunItem({ ...report.items[0], title: 'Участковый врач' });
+  assert.match(text, /^Участковый врач: сообщил бы о свободном окошке 2 декабря, 10:00 · улица Тестовая, д\. 4, к\. 1 · Врач 1/);
+});
+
+test('режим «сообщу»: не записывает, сообщает один раз, о другом окошке позже не пищит, о более раннем сообщает', async () => {
+  const clock = { now: NOW };
+  let slots = [{ ...cand, code: '602' }];
+  const { runner, events, acts } = notifyRunner({ clock, found: () => slots });
+  runner.setTargets([{ ...DISTRICT, mode: 'notify' }]);
+  runner.confirmDryRun((await runner.dryRun()).id);
+  await runner.start();
+  const found = () => events.filter((e) => e.type === 'slotFound');
+  await runner.tick();
+  assert.equal(acts.length, 0, 'createAppointment не вызывали');
+  assert.equal(found().length, 1);
+  assert.deepEqual(found()[0].payload, { targetId: DISTRICT.id, title: 'Участковый врач', slot: cand.slot, address: ADDRESS, name: 'Врач 1' });
+  assert.match(runner.status().targets[0].lastResult, /свободно 2026-12-02 10:00, запишитесь на сайте сами/);
+  clock.now += 30000; await runner.tick();
+  assert.equal(found().length, 1, 'то же окошко: повторно не сообщаем');
+  // Другое окошко, позже прежнего, и прошло меньше 10 минут — молчим.
+  slots = [{ ...cand, code: '602', complexResourceId: 11, slot: { startTime: '2026-12-02T11:00:00+03:00', endTime: '2026-12-02T11:15:00+03:00' } }];
+  clock.now += 30000; await runner.tick();
+  assert.equal(found().length, 1);
+  // Окошко раньше прежнего — сообщаем сразу.
+  slots = [{ ...cand, code: '602', complexResourceId: 12, slot: { startTime: '2026-12-02T09:30:00+03:00', endTime: '2026-12-02T09:45:00+03:00' } }];
+  clock.now += 30000; await runner.tick();
+  assert.equal(found().length, 2);
+  // Через 10 минут сообщаем и о более позднем другом окошке.
+  slots = [{ ...cand, code: '602', complexResourceId: 13, slot: { startTime: '2026-12-02T12:00:00+03:00', endTime: '2026-12-02T12:15:00+03:00' } }];
+  clock.now += 10 * 60000; await runner.tick();
+  assert.equal(found().length, 3);
+  assert.equal(acts.length, 0);
+});
+
+test('режим «сообщу»: человек записался сам — с «искать раньше» охотник переносит уже без вопросов', async () => {
+  const clock = { now: NOW };
+  let appts = [];
+  const { runner, events, acts } = notifyRunner({ clock, appts: () => appts });
+  runner.setTargets([{ ...DISTRICT, mode: 'notify', keepImproving: true }]);
+  runner.confirmDryRun((await runner.dryRun()).id);
+  await runner.start();
+  await runner.tick();
+  assert.equal(events.filter((e) => e.type === 'slotFound').length, 1);
+  appts = [{ ...booked, id: 9, startTime: '2026-12-03T15:00:00', toDoctor: { specialityId: 602 } }];
+  clock.now += 30000; await runner.tick();
+  const upd = events.find((e) => e.type === 'targetUpdated');
+  assert.ok(upd, 'цель стала переносом записи');
+  assert.equal(upd.payload.scenario, 'shiftDoctor');
+  assert.equal(acts.length, 1, 'в той же проверке перенёс сам: анкету перенос не просит');
+  assert.equal(events.filter((e) => e.type === 'slotFound').length, 1, 'о переносе не «сообщает», а переносит');
+});
+
+test('режим «сообщу»: человек записался сам — без «искать раньше» цель завершается', async () => {
+  const clock = { now: NOW };
+  let appts = [];
+  const { runner, events } = notifyRunner({ clock, appts: () => appts });
+  runner.setTargets([{ ...DISTRICT, mode: 'notify', keepImproving: false }]);
+  runner.confirmDryRun((await runner.dryRun()).id);
+  await runner.start();
+  await runner.tick();
+  appts = [{ ...booked, id: 9, toDoctor: { specialityId: 602 } }];
+  clock.now += 30000; await runner.tick();
+  const done = events.find((e) => e.type === 'targetDone');
+  assert.ok(done);
+  assert.match(done.payload.message, /к этому врачу уже есть запись/);
 });

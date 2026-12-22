@@ -381,6 +381,8 @@ test('buildTarget: дни недели попадают в цель, тольк�
 test('weekdaysText: «кроме …» или «только …», что короче', () => {
   assert.equal(ui.weekdaysText([0, 2, 3, 4, 5, 6]), 'кроме вт');
   assert.equal(ui.weekdaysText([0, 2]), 'только пн, ср');
+  assert.equal(ui.weekdaysText([4, 0, 1, 2, 3]), 'по будням');
+  assert.equal(ui.weekdaysText([5, 6]), 'по выходным');
 });
 
 test('утро и вечер: границу можно поправить, старое время от «своих дат» не мешает', () => {
@@ -392,12 +394,158 @@ test('утро и вечер: границу можно поправить, ст
   assert.deepEqual([w.timeFrom, w.timeTo], ['19:00', '08:30']);
 });
 
-test('formFromTarget: утро до 11:00 и дни недели восстанавливаются в мастере', () => {
+test('formFromTarget: старое «утром, до 11:00» открывается часами по дням, дни недели восстанавливаются', () => {
   const fresh = { ...option, current: null };
-  const m = ui.formFromTarget({ ...ui.buildTarget(fresh, { ...ui.normalizeForm({ whenPreset: 'morning', morningTo: '11:00' }), where: 'any', mode: 'auto' }) }, fresh, {});
-  assert.equal(m.whenPreset, 'morning');
-  assert.equal(m.morningTo, '11:00');
+  const old = ui.buildTarget(fresh, { ...ui.normalizeForm({ whenPreset: 'morning', morningTo: '11:00' }), where: 'any', mode: 'auto' });
+  const m = ui.formFromTarget(old, fresh, {});
+  assert.equal(m.whenPreset, 'custom');
+  assert.deepEqual(ui.dayRows(m).map((r) => [r.on, r.from, r.to]), Array(7).fill([true, '', '11:00']));
+  // Тот же поиск: цель из восстановленной формы совпадает со старой.
+  const again = ui.buildTarget(fresh, { ...ui.normalizeForm(m), where: 'any', mode: 'auto' });
+  assert.equal(again.timeTo, '11:00');
+  assert.equal(again.timeFrom, null);
+  assert.equal(again.dayTimes, undefined);
   const c = ui.formFromTarget(ui.buildTarget(fresh, { ...ui.normalizeForm({ whenPreset: 'custom', weekdays: [0, 2] }), where: 'any', mode: 'auto' }), fresh, {});
   assert.equal(c.whenPreset, 'custom');
   assert.deepEqual(c.weekdays, [0, 2]);
+});
+
+// 0.1.10: часы по дням и адреса из списка.
+const labOption = { id: 'asg:1', scenario: 'bookLdp', title: 'Анализ крови', supported: true, deadline: '2026-10-30', source: { referralId: 5 } };
+
+test('часы по дням: разное время у дней → dayTimes только у отмеченных', () => {
+  const dayTimes = {}; for (let i = 0; i < 7; i++) dayTimes[i] = { from: '', to: '' };
+  dayTimes[0] = { from: '', to: '11:00' }; dayTimes[2] = { from: '18:00', to: '' };
+  const f = ui.normalizeForm({ whenPreset: 'custom', weekdays: [0, 2, 3], dayTimes, where: 'any', mode: 'auto' });
+  assert.equal(f.when, 'range');
+  assert.deepEqual(f.dayTimes, { 0: { from: '', to: '11:00' }, 2: { from: '18:00', to: '' }, 3: { from: '', to: '' } });
+  assert.equal(f.timeFrom, ''); assert.equal(f.timeTo, '');
+  const t = ui.buildTarget(labOption, f);
+  assert.deepEqual(t.weekdays, [0, 2, 3]);
+  assert.deepEqual(Object.keys(t.dayTimes), ['0', '2', '3']);
+  assert.match(ui.describeTarget(t), /пн до 11:00; ср после 18:00; чт в любое время/);
+});
+
+test('часы по дням: одинаковое время у отмеченных дней → общее «с … до …», без dayTimes', () => {
+  const dayTimes = {}; for (let i = 0; i < 7; i++) dayTimes[i] = { from: '', to: '11:00' };
+  dayTimes[5] = { from: '10:00', to: '' }; // сб снят: его время не считается
+  const f = ui.normalizeForm({ whenPreset: 'custom', weekdays: [0, 1, 2, 3, 4], dayTimes, where: 'any' });
+  assert.equal(f.dayTimes, null);
+  assert.equal(f.timeTo, '11:00'); assert.equal(f.timeFrom, '');
+  const t = ui.buildTarget(labOption, f);
+  assert.equal(t.dayTimes, undefined);
+  assert.match(ui.describeTarget(t), /по будням, время до 11:00/);
+});
+
+test('часы по дням: один день в календаре берёт время своего дня недели', () => {
+  const dayTimes = { 0: { from: '', to: '11:00' }, 2: { from: '18:00', to: '' } };
+  // 2026-09-30 — среда
+  const f = ui.normalizeForm({ whenPreset: 'custom', dateFrom: '2026-09-30', dateTo: '2026-09-30', weekdays: [0, 2], dayTimes, where: 'any' });
+  assert.equal(f.when, 'onlyDay');
+  assert.equal(f.day, '2026-09-30');
+  assert.equal(f.timeFrom, '18:00');
+  assert.equal(f.dayTimes, null);
+});
+
+test('formFromTarget: часы по дням восстанавливаются и собираются в ту же цель', () => {
+  const f0 = ui.normalizeForm({ whenPreset: 'custom', dateFrom: '2026-10-01', dateTo: '2026-10-14', weekdays: [0, 2],
+    dayTimes: { 0: { from: '', to: '11:00' }, 2: { from: '18:00', to: '' } }, where: 'any' });
+  const t = ui.buildTarget(labOption, f0);
+  const back = ui.formFromTarget(t, labOption, { where: 'any', mode: 'auto' });
+  assert.equal(back.whenPreset, 'custom');
+  assert.deepEqual(ui.dayRows(back).map((r) => [r.on, r.from, r.to]).slice(0, 3), [[true, '', '11:00'], [false, '', ''], [true, '18:00', '']]);
+  assert.equal(ui.describeTarget(ui.buildTarget(labOption, ui.normalizeForm(back))), ui.describeTarget(t));
+});
+
+test('адреса из списка: buildTarget даёт addressIn без дублей, описание называет адреса', () => {
+  const f = ui.normalizeForm({ whenPreset: 'asap', where: 'pick', addrPick: ['ул. Ленина, д. 1', ' ул. Ленина, д. 1 ', 'пос. Остафьево, д. 3'], addressContains: 'старое' });
+  const t = ui.buildTarget(labOption, f);
+  assert.deepEqual(t.addressIn, ['ул. Ленина, д. 1', 'пос. Остафьево, д. 3']);
+  assert.ok(!t.addressContains);
+  assert.match(ui.describeTarget(t), /адрес: ул\. Ленина, д\. 1 или пос\. Остафьево, д\. 3/);
+  const many = ui.buildTarget(labOption, ui.normalizeForm({ whenPreset: 'asap', where: 'pick', addrPick: ['a, 1', 'b, 2', 'c, 3'] }));
+  assert.match(ui.describeTarget(many), /по 3 адресам из списка/);
+  const back = ui.formFromTarget(t, labOption, { where: 'any' });
+  assert.equal(back.where, 'pick');
+  assert.deepEqual(back.addrPick, t.addressIn);
+});
+
+test('upgradeForm: «только утром» и подобное из прошлых версий → часы по дням', () => {
+  assert.deepEqual(
+    (({ whenPreset, timeFrom, timeTo, weekdays, dayTimes }) => ({ whenPreset, timeFrom, timeTo, weekdays, dayTimes }))(ui.upgradeForm({ whenPreset: 'morning', morningTo: '11:00', timeFrom: '15:00' })),
+    { whenPreset: 'custom', timeFrom: '', timeTo: '11:00', weekdays: null, dayTimes: null });
+  const ev = ui.upgradeForm({ whenPreset: 'evening' });
+  assert.equal(ev.timeFrom, '18:00'); assert.equal(ev.timeTo, '');
+  const w = ui.upgradeForm({ whenPreset: 'work', workTo: '08:30' });
+  assert.equal(w.timeFrom, '18:00'); assert.equal(w.timeTo, '08:30');
+  assert.equal(w.morningTo, undefined);
+  const asap = ui.upgradeForm({ whenPreset: 'asap', where: 'contains', addrAny: ['Ленина'] });
+  assert.equal(asap.whenPreset, 'asap');
+  assert.equal(asap.where, 'list', 'старый фильтр «Подходят/Кроме» остаётся как был');
+  assert.deepEqual(asap.addrPick, []);
+  // Новое время собирается в ту же цель, что давал старый пресет.
+  const old = ui.buildTarget(labOption, ui.normalizeForm({ whenPreset: 'morning', morningTo: '11:00', where: 'any' }));
+  const now = ui.buildTarget(labOption, ui.normalizeForm(ui.upgradeForm({ whenPreset: 'morning', morningTo: '11:00', where: 'any' })));
+  assert.equal(ui.describeTarget(now), ui.describeTarget(old));
+});
+
+test('pickFromTags: старый фильтр адреса отмечает подходящие адреса из списка', () => {
+  const { addressMatches } = require('../core/filters.js');
+  const list = ['ул. Знамя Труда, д. 15', 'пос. Остафьево, д. 3', 'Шишкин лес, д. 30'];
+  assert.deepEqual(ui.pickFromTags(list, ['Знамя труда', 'Остафьево'], [], addressMatches), ['ул. Знамя Труда, д. 15', 'пос. Остафьево, д. 3']);
+  assert.deepEqual(ui.pickFromTags(list, [], ['Шишкин'], addressMatches), ['ул. Знамя Труда, д. 15', 'пос. Остафьево, д. 3']);
+  assert.deepEqual(ui.pickFromTags(list, [], [], addressMatches), []);
+});
+
+test('кнопки времени: по умолчанию «любое», готовые кнопки узнаются по времени, иначе «своё…»', () => {
+  assert.equal(ui.timeChipOf({ timeFrom: '', timeTo: '' }), 'any');
+  assert.equal(ui.timeChipOf({}), 'any');
+  assert.equal(ui.timeChipOf({ timeFrom: '', timeTo: '12:00' }), 'morning');
+  assert.equal(ui.timeChipOf({ timeFrom: '12:00', timeTo: '18:00' }), 'day');
+  assert.equal(ui.timeChipOf({ timeFrom: '18:00', timeTo: '' }), 'evening');
+  assert.equal(ui.timeChipOf({ timeFrom: '', timeTo: '11:00' }), 'own');
+  assert.equal(ui.timeChipOf({ timeFrom: '', timeTo: '', timeChip: 'own' }), 'own', '«своё…» нажали, поля ещё пустые');
+  // «Только утром» из 0.1.9 после upgradeForm попадает на кнопку «утром».
+  assert.equal(ui.timeChipOf(ui.upgradeForm({ whenPreset: 'morning' })), 'morning');
+  assert.equal(ui.timeChipOf(ui.upgradeForm({ whenPreset: 'evening' })), 'evening');
+});
+
+test('кнопки времени: «утром» у отмеченных дней даёт цель «до 12:00», без dayTimes', () => {
+  const t = ui.buildTarget(option, ui.normalizeForm({ whenPreset: 'custom', where: 'any', mode: 'auto', weekdays: [0, 1, 2, 3, 4], timeFrom: '', timeTo: '12:00', timeChip: null, dayTimes: null }));
+  assert.equal(t.timeTo, '12:00');
+  assert.equal(t.timeFrom, null);
+  assert.deepEqual(t.weekdays, [0, 1, 2, 3, 4]);
+  assert.equal(t.dayTimes, undefined);
+  assert.equal('timeChip' in t, false, 'кнопка времени в цель не попадает');
+});
+
+test('разное время в разные дни: строки заполнены общим временем, одинаковые сворачиваются обратно', () => {
+  const dt = {};
+  for (let i = 0; i < 7; i++) dt[String(i)] = { from: '', to: '12:00' };
+  const same = ui.buildTarget(option, ui.normalizeForm({ whenPreset: 'custom', where: 'any', mode: 'auto', weekdays: [0, 1, 2, 3, 4], dayTimes: dt }));
+  assert.equal(same.timeTo, '12:00');
+  assert.equal(same.dayTimes, undefined);
+  const diff = ui.buildTarget(option, ui.normalizeForm({ whenPreset: 'custom', where: 'any', mode: 'auto', weekdays: [0, 1, 2, 3, 4], dayTimes: { ...dt, 2: { from: '18:00', to: '' } } }));
+  assert.deepEqual(diff.dayTimes['2'], { from: '18:00', to: '' });
+  assert.deepEqual(diff.dayTimes['0'], { from: '', to: '12:00' });
+  assert.equal(diff.dayTimes['5'], undefined, 'суббота не отмечена');
+  const back = ui.formFromTarget(diff);
+  assert.ok(back.dayTimes, 'при правке поиск откроется строками по дням');
+});
+
+test('врачи из списка: цель с doctorIn, описание и восстановление при правке', () => {
+  const doc = { id: 'appt:9', scenario: 'shiftDoctor', title: 'Терапевт', current: '2026-09-30T13:45:00+03:00', supported: true, source: { appointmentId: 9 } };
+  const form = { whenPreset: 'asap', where: 'any', mode: 'auto', doctor: 'pick',
+    docPick: [{ id: '5', name: 'Иванова И.И.' }, { id: 5, name: 'Иванова И.И.' }, { id: '7', name: 'Петров П.П.' }] };
+  const t = ui.buildTarget(doc, ui.normalizeForm(form));
+  assert.deepEqual(t.doctorIn, [{ id: '5', name: 'Иванова И.И.' }, { id: '7', name: 'Петров П.П.' }], 'без повторов');
+  assert.equal(t.doctorContains, null);
+  assert.match(ui.describeTarget(t), /к врачам Иванова И\.И\. или Петров П\.П\./);
+  const back = ui.formFromTarget(t, doc);
+  assert.equal(back.doctor, 'pick');
+  assert.deepEqual(back.docPick, t.doctorIn);
+  assert.equal(ui.doctorInText([{ id: '1', name: 'А' }, { id: '2', name: 'Б' }, { id: '3', name: 'В' }]), 'к 3 врачам из списка');
+  assert.equal(ui.doctorInText([{ id: '1', name: 'Иванова И.И.' }]), 'к врачу Иванова И.И.');
+  const anyDoc = ui.buildTarget(doc, ui.normalizeForm({ ...form, doctor: 'any' }));
+  assert.equal('doctorIn' in anyDoc, false, '«к любому врачу»: поля нет');
 });
